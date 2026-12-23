@@ -18,24 +18,15 @@ int trigger6_read_modes(struct trigger6_device *trigger6, int output_index,
 int trigger6_read_connector_status(struct trigger6_device *trigger6,
 				   int output_index)
 {
+	struct usb_device *usb_dev = interface_to_usbdev(trigger6->intf);
+	u8 status;
 	int ret;
-	struct usb_interface *intf = trigger6->intf;
-	struct usb_device *usb_dev = interface_to_usbdev(intf);
 
-	u8 *status;
-	status = kmalloc(1, GFP_KERNEL);
-
-	ret = usb_control_msg(usb_dev, usb_rcvctrlpipe(usb_dev, 0), 0x87,
-			      USB_DIR_IN | USB_TYPE_VENDOR, output_index, 0,
-			      status, 1, USB_CTRL_GET_TIMEOUT);
-
-	if (ret < 0)
-		return ret;
-
-	ret = *status;
-	kfree(status);
-
-	return ret;
+	ret = usb_control_msg_recv(usb_dev, 0, 0x87,
+				   USB_DIR_IN | USB_TYPE_VENDOR, output_index, 0,
+				   &status, sizeof(status), USB_CTRL_GET_TIMEOUT,
+				   GFP_KERNEL);
+	return ret ? ret : status;
 }
 
 int trigger6_enable_output(struct trigger6_device *trigger6)

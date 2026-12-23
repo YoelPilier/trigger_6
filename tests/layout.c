@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include "trigger6_layout.h"
+
+static void check(unsigned int width, unsigned int height)
+{
+	unsigned int pitch = width * 3, rows = trigger6_rows(pitch);
+	unsigned int total = TRIGGER6_HEADER_SIZE + pitch * height;
+	unsigned char *frame = calloc(total, 1);
+	unsigned int offset = 0;
+	unsigned int top = rows - 1, bottom = height - 1;
+
+	assert(frame && rows);
+	for (unsigned int first = 0; first < height; first += rows) {
+		unsigned int end = first + rows < height ? first + rows : height;
+		unsigned int size = (end - first) * pitch + (first ? 0 : TRIGGER6_HEADER_SIZE);
+
+		assert(size <= TRIGGER6_MAX_TRANSFER_LENGTH);
+		for (unsigned int y = first; y < end; y++) {
+			unsigned int start = trigger6_pixel_offset(first, pitch, 1, y);
+
+			assert(offset + start == TRIGGER6_HEADER_SIZE + y * pitch + 3);
+			assert(start + pitch - 3 <= size);
+			if (y >= top && y < bottom)
+				memset(frame + offset + start, 1, pitch - 6);
+		}
+		offset += size;
+	}
+	assert(offset == total);
+	for (unsigned int i = 0; i < TRIGGER6_HEADER_SIZE; i++)
+		assert(!frame[i]);
+	for (unsigned int y = 0; y < height; y++)
+		for (unsigned int x = 0; x < pitch; x++)
+			assert(frame[TRIGGER6_HEADER_SIZE + pitch * y + x] ==
+			       (y >= top && y < bottom && x >= 3 && x < pitch - 3));
+	free(frame);
+}
+
+static void check_updates(unsigned int width, unsigned int height)
+{
+	unsigned int pitch = width * 3, rows = trigger6_rows(pitch);
+
+	for (unsigned int top = 0; top < height; top++) {
+		unsigned int bottom = top + 2 * rows + 1;
+		unsigned int next = 0x60 + top * pitch;
+
+		if (bottom > height)
+			bottom = height;
+		for (unsigned int y = top; y < bottom;) {
+			unsigned int strip = y / rows * rows;
+			unsigned int end = strip + rows;
+			struct trigger6_span span;
+
+			if (end > bottom)
+				end = bottom;
+			span = trigger6_row_span(strip, pitch, y, end);
+			assert(span.address == next);
+			assert(span.offset == (strip ? 0 : 48) + (y - strip) * pitch);
+			assert(span.offset + span.length <= TRIGGER6_MAX_TRANSFER_LENGTH);
+			assert(span.length == (end - y) * pitch);
+			next += span.length;
+			y = end;
+		}
+		assert(next == 0x60 + bottom * pitch);
+	}
+}
+
+static void check_pointer_and_video(void)
+{
+	const struct trigger6_clip rects[] = {
+		{32, 144, 912, 640},     /* video */
+		{1760, 984, 1792, 1016}, /* old pointer */
+		{1780, 992, 1812, 1024}, /* new pointer */
+	};
+	unsigned int rows = trigger6_rows(1920 * 3), dirty = 0, pixels = 0;
+
+	for (unsigned int y = 0; y < 1080; y += rows) {
+		struct trigger6_damage d = {0};
+
+		for (unsigned int i = 0; i < sizeof(rects) / sizeof(rects[0]); i++)
+			trigger6_add_clip(&d, 1920, y, y + rows, rects[i]);
+		dirty += d.end - d.first;
+		for (unsigned int i = 0; i < d.count; i++) {
+			struct trigger6_clip c = d.clips[i];
+
+			assert(c.top >= y && c.bottom <= y + rows);
+			pixels += (c.right - c.left) * (c.bottom - c.top);
+		}
+	}
+	assert(dirty == 496 + 40);
+	assert(pixels == 880 * 496 + 2 * 32 * 32);
+}
+
+static void check_overflow(void)
+{
+	struct trigger6_damage d = {0};
+
+	for (unsigned int i = 0; i <= TRIGGER6_MAX_CLIPS; i++)
+		trigger6_add_clip(&d, 1920, 34, 51,
+				  (struct trigger6_clip){i, 34 + i, i + 1, 35 + i});
+	assert(d.count == 1 && d.first == 34 && d.end == 35 + TRIGGER6_MAX_CLIPS);
+	assert(d.clips[0].left == 0 && d.clips[0].right == 1920);
+	assert(d.clips[0].top == d.first && d.clips[0].bottom == d.end);
+}
+
+int main(void)
+{
+	assert(trigger6_worker_count(32 * 32, 4, 8) == 1);
+	assert(trigger6_worker_count(1920 * 1080, 4, 8) == 4);
+	assert(trigger6_worker_count(1920 * 1080, 1, 8) == 1);
+	assert(trigger6_worker_count(1920 * 1080, 8, 2) == 2);
+	assert(trigger6_worker_count(1920 * 1080, 0, 8) == 1);
+	/* Small pointer updates versus a video, scattered damage and a modeset. */
+	assert(trigger6_small_update(3, 32, 1080));
+	assert(trigger6_small_update(1, 1, 1080));
+	assert(!trigger6_small_update(4, 32, 1080));
+	assert(!trigger6_small_update(30, 496, 1080));
+	assert(!trigger6_small_update(3, 80, 480));
+	assert(!trigger6_small_update(1, 32, 32));
+	assert(!trigger6_small_update(0, 0, 1080));
+	check_pointer_and_video();
+	check_overflow();
+	check_updates(1366, 768);
+	check_updates(1920, 1080);
+	check_updates(4096, 4096);
+	check(640, 480);
+	check(1366, 768);
+	check(1920, 1080);
+	check(1920, 34);
+	check(4096, 4096);
+	return 0;
+}

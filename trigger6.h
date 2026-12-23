@@ -16,14 +16,9 @@
 #define DRIVER_DESC "Magic Control Technology Trigger 6"
 
 #define DRIVER_MAJOR 0
-#define DRIVER_MINOR 0
-#define DRIVER_PATCHLEVEL 1
+#define DRIVER_MINOR 2
+#define DRIVER_PATCHLEVEL 7
 
-#define TRIGGER6_ENDPOINT_BULK_IN	0x1
-#define TRIGGER6_ENDPOINT_BULK_OUT	0x2
-#define TRIGGER6_ENDPOINT_INTERRUPT_IN	0x3
-
-#define TRIGGER6_MAX_TRANSFER_LENGTH 0x19000
 
 struct trigger6_mode {
 	u32 pixel_clock_khz;
@@ -75,16 +70,9 @@ struct trigger6_video_header {
 	__le32 unk13;
 } __packed;
 
-struct trigger6_urb {
-	struct list_head entry;
-	struct trigger6_device *parent;
-	struct urb *urb;
-};
-
 struct trigger6_device {
 	struct drm_device drm;
 	struct usb_interface *intf;
-	struct device *dmadev;
 
 	struct drm_connector connector;
 	// TODO Handle more pipes
@@ -92,15 +80,17 @@ struct trigger6_device {
 
 	struct trigger6_mode modes[30];
 
-	u8 *frame_data;
-	size_t frame_data_size;
-
-	int num_urbs;
-	atomic_t urbs_in_flight;
-	struct list_head urb_available_list;
-	spinlock_t urb_available_list_lock;
-	struct semaphore urb_available_list_sem;
-	struct completion transfer_done;
+	struct usb_anchor pending;
+	unsigned int pipe;
+	struct trigger6_chunk *chunks;
+	struct trigger6_worker *workers;
+	atomic_t next_strip;
+	struct urb *flip_session, *flip;
+	atomic_t transfer_error;
+	atomic64_t frames, partial_frames, payload_bytes, usb_errors;
+	atomic64_t pixels, wait_ns, convert_ns, update_ns;
+	unsigned int count, width, height;
+	bool valid;
 };
 
 #define to_trigger6(x) container_of(x, struct trigger6_device, drm)
@@ -114,16 +104,14 @@ int trigger6_read_modes(struct trigger6_device *trigger6, int output_index,
 int trigger6_read_connector_status(struct trigger6_device *trigger6,
 				   int output_index);
 
-int trigger6_init_urb(struct trigger6_device *trigger6, size_t total_size);
-struct urb *trigger6_get_urb(struct trigger6_device *trigger6);
-void trigger6_urb_completion(struct urb *urb);
-void trigger6_free_urb(struct trigger6_device *trigger6);
+void trigger6_free_frame(struct trigger6_device *dev);
+int trigger6_update_frame(struct trigger6_device *dev,
+			  struct drm_plane_state *state,
+			  const struct drm_plane_state *old_state);
 
 int trigger6_enable_output(struct trigger6_device *trigger6);
 int trigger6_disable_output(struct trigger6_device *trigger6);
 
-void trigger6_send_frame(struct trigger6_device *trigger6, void *buf,
-			 size_t buf_size);
 enum drm_mode_status
 trigger6_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
 			 const struct drm_display_mode *mode);

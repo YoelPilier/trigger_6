@@ -13,3 +13,6 @@ modules.order
 .project
 .settings
 .cache.mk
+/result
+
+__pycache__/

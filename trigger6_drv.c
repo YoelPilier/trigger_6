@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/module.h>
-#include <linux/vmalloc.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
@@ -26,33 +25,16 @@
 static int trigger6_usb_suspend(struct usb_interface *interface,
 				pm_message_t message)
 {
-	struct drm_device *dev = usb_get_intfdata(interface);
+	struct trigger6_device *trigger6 = usb_get_intfdata(interface);
 
-	return drm_mode_config_helper_suspend(dev);
+	return drm_mode_config_helper_suspend(&trigger6->drm);
 }
 
 static int trigger6_usb_resume(struct usb_interface *interface)
 {
-	struct drm_device *dev = usb_get_intfdata(interface);
+	struct trigger6_device *trigger6 = usb_get_intfdata(interface);
 
-	return drm_mode_config_helper_resume(dev);
-}
-
-/*
- * FIXME: Dma-buf sharing requires DMA support by the importing device.
- *        This function is a workaround to make USB devices work as well.
- *        See todo.rst for how to fix the issue in the dma-buf framework.
- */
-static struct drm_gem_object *
-trigger6_driver_gem_prime_import(struct drm_device *dev,
-				 struct dma_buf *dma_buf)
-{
-	struct trigger6_device *trigger6 = to_trigger6(dev);
-
-	if (!trigger6->dmadev)
-		return ERR_PTR(-ENODEV);
-
-	return drm_gem_prime_import_dev(dev, dma_buf, trigger6->dmadev);
+	return drm_mode_config_helper_resume(&trigger6->drm);
 }
 
 DEFINE_DRM_GEM_FOPS(trigger6_driver_fops);
@@ -62,9 +44,9 @@ static const struct drm_driver driver = {
 
 	/* GEM hooks */
 	.fops = &trigger6_driver_fops,
+	/* We only CPU-map imported buffers. USB reads our own strips. */
 	DRM_GEM_SHMEM_DRIVER_OPS,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
-	.gem_prime_import = trigger6_driver_gem_prime_import,
 
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
@@ -105,20 +87,23 @@ static void trigger6_pipe_enable(struct drm_simple_display_pipe *pipe,
 				 struct drm_plane_state *plane_state)
 {
 	struct trigger6_device *trigger6 = to_trigger6(pipe->crtc.dev);
+	struct trigger6_mode *mode = trigger6_get_mode(pipe, &crtc_state->adjusted_mode);
+	int ret;
 
-	trigger6_enable_output(trigger6);
-
-	if (crtc_state->mode_changed) {
-		trigger6_set_resolution(
-			trigger6,
-			trigger6_get_mode(pipe, &crtc_state->adjusted_mode));
-	}
+	if (IS_ERR(mode))
+		return;
+	ret = trigger6_enable_output(trigger6);
+	if (!ret)
+		ret = trigger6_set_resolution(trigger6, mode);
+	if (ret != sizeof(*mode))
+		drm_err(&trigger6->drm, "Failed to configure output: %d\n", ret);
 }
 
 static void trigger6_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct trigger6_device *device = to_trigger6(pipe->crtc.dev);
 
+	trigger6_free_frame(device);
 	trigger6_disable_output(device);
 }
 
@@ -134,63 +119,20 @@ trigger6_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
 static void trigger6_pipe_update(struct drm_simple_display_pipe *pipe,
 				 struct drm_plane_state *old_state)
 {
-	int ret;
-	struct trigger6_device *trigger6 = to_trigger6(pipe->crtc.dev);
+	struct trigger6_device *dev = to_trigger6(pipe->crtc.dev);
 	struct drm_plane_state *state = pipe->plane.state;
-	struct drm_shadow_plane_state *shadow_plane_state =
-		to_drm_shadow_plane_state(state);
-	int width, height;
-	size_t buf_size;
-	struct drm_rect current_rect;
+	struct drm_rect damage;
+	int idx, ret;
 
-	if (!drm_atomic_helper_damage_merged(old_state, state, &current_rect))
+	if (!drm_atomic_helper_damage_merged(old_state, state, &damage))
+		return;
+	if (!drm_dev_enter(&dev->drm, &idx))
 		return;
 
-	if (!wait_for_completion_timeout(&trigger6->transfer_done,
-					 msecs_to_jiffies(1000))) {
-		drm_warn(&trigger6->drm, "Previous frame transfer timed out");
-	}
-	reinit_completion(&trigger6->transfer_done);
-
-		// hack to force full screen updates for now
-		current_rect.x1 = 0;
-		current_rect.y1 = 0;
-		current_rect.x2 = state->fb->width;
-		current_rect.y2 = state->fb->height;
-
-		width = drm_rect_width(&current_rect);
-		height = drm_rect_height(&current_rect);
-	buf_size = sizeof(struct trigger6_video_header) + width * height * 3;
-
-	struct trigger6_video_header *hdr =
-		(struct trigger6_video_header *)trigger6->frame_data;
-	hdr->type = cpu_to_le32(0x3);
-	hdr->data_length = cpu_to_le32(buf_size);
-	hdr->sequence_counter = cpu_to_le32(1);
-	hdr->unk4 = cpu_to_le32(0x9);
-		// Guessed from pcap
-	hdr->width = cpu_to_le16(width * 3);
-	hdr->height = cpu_to_le16(0);
-	hdr->start_address = cpu_to_le32(0x60);
-	hdr->end_address = cpu_to_le32(0x60);
-	hdr->image_format = cpu_to_le32(TRIGGER6_BGR24_FORMAT);
-
-		// Put BGR24 representation of framebuffer into buf
-		ret = drm_gem_fb_begin_cpu_access(state->fb, DMA_FROM_DEVICE);
-		if (ret < 0) {
-		drm_warn(&trigger6->drm, "fb CPU access failed: %d", ret);
-		complete(&trigger6->transfer_done);
-		return;
-	}
-
-	struct iosys_map dst_map = IOSYS_MAP_INIT_VADDR(
-		trigger6->frame_data + sizeof(struct trigger6_video_header));
-	struct drm_format_conv_state fmtcnv_state = DRM_FORMAT_CONV_STATE_INIT;
-	drm_fb_xrgb8888_to_rgb888(&dst_map, NULL, &shadow_plane_state->data[0],
-				  state->fb, &current_rect, &fmtcnv_state);
-		drm_gem_fb_end_cpu_access(state->fb, DMA_FROM_DEVICE);
-
-	trigger6_send_frame(trigger6, trigger6->frame_data, buf_size);
+	ret = trigger6_update_frame(dev, state, old_state);
+	if (ret)
+		drm_err_ratelimited(&dev->drm, "Frame update failed: %d\n", ret);
+	drm_dev_exit(idx);
 }
 
 static const struct drm_simple_display_pipe_funcs trigger6_pipe_funcs = {
@@ -203,6 +145,14 @@ static const struct drm_simple_display_pipe_funcs trigger6_pipe_funcs = {
 
 static const uint32_t trigger6_pipe_formats[] = {
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+};
+
+static const uint64_t trigger6_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
 };
 
 static int trigger6_usb_probe(struct usb_interface *interface,
@@ -211,6 +161,11 @@ static int trigger6_usb_probe(struct usb_interface *interface,
 	int ret;
 	struct trigger6_device *trigger6;
 	struct drm_device *dev;
+	struct usb_endpoint_descriptor *out;
+
+	ret = usb_find_bulk_out_endpoint(interface->cur_altsetting, &out);
+	if (ret)
+		return ret;
 
 	trigger6 = devm_drm_dev_alloc(&interface->dev, &driver,
 				      struct trigger6_device, drm);
@@ -220,58 +175,40 @@ static int trigger6_usb_probe(struct usb_interface *interface,
 	trigger6->intf = interface;
 	dev = &trigger6->drm;
 
-	trigger6->dmadev = usb_intf_get_dma_device(interface);
-	if (!trigger6->dmadev)
-		drm_warn(dev,
-			 "buffer sharing not supported"); /* not an error */
-
 	ret = drmm_mode_config_init(dev);
 	if (ret)
-		goto err_put_device;
+		return ret;
 
-	trigger6_read_modes(trigger6, 0, 0, trigger6->modes, 512);
-	trigger6_read_modes(trigger6, 0, 512, trigger6->modes + 16, 448);
+	init_usb_anchor(&trigger6->pending);
+	trigger6->pipe = usb_sndbulkpipe(interface_to_usbdev(interface),
+					usb_endpoint_num(out));
 
-	size_t max_pixels = 0;
-	for (int i = 0; i < ARRAY_SIZE(trigger6->modes); i++) {
-		size_t pixels = (size_t)trigger6->modes[i].line_active_pixels *
-				trigger6->modes[i].frame_active_lines;
-		max_pixels = MAX(max_pixels, pixels);
+	ret = trigger6_read_modes(trigger6, 0, 0, trigger6->modes, 512);
+	if (ret < 0)
+		return ret;
+	if (ret == 512) {
+		ret = trigger6_read_modes(trigger6, 0, 512, trigger6->modes + 16, 448);
+		if (ret < 0)
+			return ret;
 	}
-
-	trigger6->frame_data_size =
-		sizeof(struct trigger6_video_header) + max_pixels * 3;
-	trigger6->frame_data = vmalloc_32(trigger6->frame_data_size);
-	if (!trigger6->frame_data) {
-		ret = -ENOMEM;
-		goto err_put_device;
-	}
-
-	/* No idea */
-	ret = trigger6_init_urb(trigger6, trigger6->frame_data_size);
-	if (ret <= 0) {
-		vfree(trigger6->frame_data);
-		goto err_put_device;
-	}
-	init_completion(&trigger6->transfer_done);
-	complete(&trigger6->transfer_done);
 
 	dev->mode_config.min_width = 0;
-	dev->mode_config.max_width = 10000;
+	dev->mode_config.max_width = DRM_SHADOW_PLANE_MAX_WIDTH;
 	dev->mode_config.min_height = 0;
-	dev->mode_config.max_height = 10000;
+	dev->mode_config.max_height = DRM_SHADOW_PLANE_MAX_HEIGHT;
 	dev->mode_config.funcs = &trigger6_mode_config_funcs;
 
 	ret = trigger6_connector_init(trigger6);
 	if (ret)
-		goto err_put_device;
+		return ret;
 
 	ret = drm_simple_display_pipe_init(
 		&trigger6->drm, &trigger6->display_pipe, &trigger6_pipe_funcs,
-		trigger6_pipe_formats, ARRAY_SIZE(trigger6_pipe_formats), NULL,
+		trigger6_pipe_formats, ARRAY_SIZE(trigger6_pipe_formats),
+		trigger6_modifiers,
 		&trigger6->connector);
 	if (ret)
-		goto err_put_device;
+		return ret;
 
 	drm_plane_enable_fb_damage_clips(&trigger6->display_pipe.plane);
 
@@ -282,16 +219,14 @@ static int trigger6_usb_probe(struct usb_interface *interface,
 	drm_kms_helper_poll_init(dev);
 
 	ret = drm_dev_register(dev, 0);
-	if (ret)
-		goto err_put_device;
+	if (ret) {
+		drm_kms_helper_poll_fini(dev);
+		return ret;
+	}
 
 	drm_client_setup(dev, NULL);
 
 	return 0;
-
-err_put_device:
-	put_device(trigger6->dmadev);
-	return ret;
 }
 
 static void trigger6_usb_disconnect(struct usb_interface *interface)
@@ -303,16 +238,7 @@ static void trigger6_usb_disconnect(struct usb_interface *interface)
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);
 
-	if (!wait_for_completion_timeout(&trigger6->transfer_done,
-					 msecs_to_jiffies(5000)))
-		drm_warn(dev, "Timed out waiting for URBs during disconnect");
-
-	trigger6_free_urb(trigger6);
-	vfree(trigger6->frame_data);
-	trigger6->frame_data = NULL;
-
-	put_device(trigger6->dmadev);
-	trigger6->dmadev = NULL;
+	trigger6_free_frame(trigger6);
 }
 
 static const struct usb_device_id id_table[] = {
@@ -321,6 +247,36 @@ static const struct usb_device_id id_table[] = {
 };
 MODULE_DEVICE_TABLE(usb, id_table);
 
+static ssize_t transfer_stats_show(struct device *device,
+				   struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%lld %lld %lld %lld\n",
+			  atomic64_read(&dev->frames), atomic64_read(&dev->partial_frames),
+			  atomic64_read(&dev->payload_bytes), atomic64_read(&dev->usb_errors));
+}
+static DEVICE_ATTR_RO(transfer_stats);
+
+static ssize_t update_stats_show(struct device *device,
+				 struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%lld %lld %lld %lld %lld\n",
+			  atomic64_read(&dev->frames), atomic64_read(&dev->pixels),
+			  atomic64_read(&dev->wait_ns), atomic64_read(&dev->convert_ns),
+			  atomic64_read(&dev->update_ns));
+}
+static DEVICE_ATTR_RO(update_stats);
+
+static struct attribute *trigger6_attrs[] = {
+	&dev_attr_update_stats.attr,
+	&dev_attr_transfer_stats.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(trigger6);
+
 static struct usb_driver trigger6_driver = {
 	.name = DRIVER_NAME,
 	.probe = trigger6_usb_probe,
@@ -328,6 +284,7 @@ static struct usb_driver trigger6_driver = {
 	.suspend = trigger6_usb_suspend,
 	.resume = trigger6_usb_resume,
 	.id_table = id_table,
+	.dev_groups = trigger6_groups,
 };
 
 module_usb_driver(trigger6_driver);

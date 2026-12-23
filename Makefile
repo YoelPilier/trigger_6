@@ -12,8 +12,8 @@ KSRC ?= /lib/modules/$(KVER)/build
 all:	modules
 
 modules:
-	make CHECK="/usr/bin/sparse" -C $(KSRC) M=$(PWD) modules
+	$(MAKE) -C $(KSRC) M=$(CURDIR) modules
 
 clean:
-	make -C $(KSRC) M=$(PWD) clean
-	rm -f $(PWD)/Module.symvers $(PWD)/*.ur-safe
+	$(MAKE) -C $(KSRC) M=$(CURDIR) clean
+	rm -f $(CURDIR)/Module.symvers $(CURDIR)/*.ur-safe
