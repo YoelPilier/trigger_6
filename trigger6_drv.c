@@ -343,7 +343,7 @@ static ssize_t skipped_frames_show(struct device *device,
 }
 static DEVICE_ATTR_RO(skipped_frames);
 
-#ifdef TRIGGER6_JPEG_TRIAL
+#if defined(TRIGGER6_JPEG_TRIAL) && !defined(TRIGGER6_SERVICE)
 static ssize_t jpeg_trial_store(struct device *device, struct device_attribute *attr,
 				const char *buf, size_t count)
 {
@@ -394,7 +394,21 @@ static ssize_t jpeg_times_show(struct device *device, struct device_attribute *a
 static DEVICE_ATTR_RO(jpeg_times);
 #endif
 
+#ifdef TRIGGER6_VK
+static ssize_t snapshot_stats_show(struct device *device, struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%lld %lld %lld\n", atomic64_read(&dev->snapshots),
+			  atomic64_read(&dev->imports), atomic64_read(&dev->snapshot_ns));
+}
+static DEVICE_ATTR_RO(snapshot_stats);
+#endif
+
 static struct attribute *trigger6_attrs[] = {
+#ifdef TRIGGER6_VK
+	&dev_attr_snapshot_stats.attr,
+#endif
 #ifdef TRIGGER6_STREAM
 	&dev_attr_jpeg_stats.attr,
 	&dev_attr_jpeg_times.attr,
@@ -402,7 +416,7 @@ static struct attribute *trigger6_attrs[] = {
 #ifdef TRIGGER6_STEPS
 	&dev_attr_jpeg_steps.attr,
 #endif
-#ifdef TRIGGER6_JPEG_TRIAL
+#if defined(TRIGGER6_JPEG_TRIAL) && !defined(TRIGGER6_SERVICE)
 	&dev_attr_jpeg_trial.attr,
 #endif
 	&dev_attr_skipped_frames.attr,

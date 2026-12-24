@@ -6,7 +6,8 @@
 
 ## Español
 
-**La rama `main` instala la 0.2.15.** Incluye el cursor por hardware de la
+**NixOS instala la 0.2.15 por defecto.** La [variante 0.2.23 con Vulkan](#vulkan-nixos)
+es opcional y experimental. La configuración predeterminada incluye el cursor por hardware de la
 0.2.14 y omite actualizaciones pequeñas si los píxeles BGR24 son idénticos.
 Mantiene desactivados los envíos parciales, JPEG y RGB32. La primera
 versión de referencia funcional sigue disponible como `v0.2.7`.
@@ -35,7 +36,8 @@ en la captura sigue desactivada. [Notas sobre el protocolo](docs/protocolo.md).
 
 ## English
 
-**The `main` branch installs 0.2.15.** It includes the 0.2.14 hardware
+**NixOS installs 0.2.15 by default.** The [0.2.23 Vulkan variant](#vulkan-nixos)
+is optional and experimental. The default includes the 0.2.14 hardware
 cursor and skips small updates when BGR24 pixels are identical. Partial
 writes, JPEG and RGB32 remain off. The first working baseline is available
 as `v0.2.7`.
@@ -94,6 +96,65 @@ trigger6.nixosModules.default
   };
 }
 ```
+
+<a id="vulkan-nixos"></a>
+
+### Vulkan opcional / Optional Vulkan · 0.2.23
+
+La entrada de `main` incluye esta opción. Si ya usas el módulo, actualiza
+la entrada con `nix flake update trigger6` en tu configuración de NixOS.
+Sustituye el bloque de opciones anterior por el siguiente. Conserva el
+`flake.lock` para reproducir la misma revisión en otro equipo.
+
+The `main` input includes this option. If you already use the module, run
+`nix flake update trigger6` in your NixOS configuration. Replace the
+settings above with the following block. Keep `flake.lock` to reproduce the
+same revision on another machine.
+
+```nix
+hardware.trigger6 = {
+  enable = true;
+  workers = 4;
+  hardwareCursor = true;
+  skipUnchanged = true;
+  partial = false;
+  vulkan = {
+    enable = true;
+    maxFps = 60;
+  };
+};
+```
+
+Se admite 30 o 60. El servicio de systemd se solicita al aparecer
+`/dev/trigger6nv12`. Usa una cuenta de sistema dedicada con acceso al
+grupo `render` y a los píxeles del escritorio. La variante instalada
+usa un solo módulo `trigger6`. Arranca en BGR24 y comprueba Vulkan antes
+de solicitar NV12 a 1920 × 1080. No ejecutes las pruebas de recarga con
+esta variante instalada. Para detener la conversión temporalmente usa
+`sudo systemctl stop trigger6-vulkan`. Para regresar a la variante estable
+desactiva `hardware.trigger6.vulkan.enable`, reconstruye y reinicia.
+La integración de arranque aún requiere validación en el monitor físico.
+
+Choose 30 or 60. The device node `/dev/trigger6nv12` requests a systemd
+service running under a dedicated system account with access to the
+`render` group and desktop pixels. A single `trigger6` module starts in
+BGR24 and the service checks Vulkan before requesting 1920 × 1080 NV12.
+Avoid module reload tests with this variant installed. Temporarily stop
+conversion with `sudo systemctl stop trigger6-vulkan`. Disable
+`hardware.trigger6.vulkan.enable`, rebuild and reboot to return to the
+stable module. Startup on the physical monitor still needs validation.
+
+Después de reiniciar, comprueba el servicio y los contadores de envíos,
+respuestas y restauraciones. After reboot, check the service and the
+submission, reply and restoration counters.
+
+```bash
+systemctl status trigger6-vulkan
+journalctl -b -u trigger6-vulkan -n 30
+cat /sys/bus/usb/drivers/trigger6/*:*/jpeg_stats
+```
+
+### Aplicar la configuración / Apply the configuration
 
 Desde la configuración del sistema sustituye `myhost` por el nombre de tu
 configuración. Guarda en Git tanto `flake.nix` como `flake.lock` para fijar la
@@ -516,3 +577,178 @@ The first 0.2.14 trial showed a correct pointer across repeated entries
 onto the LG and correct colors in RGB32. BGR24 reached 33.6 submissions/s
 and RGB32 reached 29.8. BGR24 remains the default. See the
 [preparation, USB and power measurements](docs/protocolo.md).
+
+### 0.2.17.1 · Ensayo NV12 / NV12 trial
+
+El script experimental `./nv12.sh` compila y verifica
+el módulo temporal. El controlador normal de NixOS sigue en la 0.2.15.
+Para la prueba física se requiere esa versión activa, Niri, sudo y un único
+USB32HDES compatible en 1080p. Guarda tu trabajo, usa una terminal de la
+pantalla principal y ejecuta `./nv12.sh --live`. Reconecta el USB cuando
+se indique al inicio y al final. Busca barras de color, grises, colores invertidos y colores con franja
+blanca horizontal en el LG durante cinco segundos. Si se interrumpe, usa `./nv12.sh --back` para recuperar
+el módulo del sistema. Consulta los [detalles del ensayo](docs/protocolo.md).
+
+The experimental script `./nv12.sh` builds and checks
+the temporary module. The normal NixOS driver stays at 0.2.15. The live
+test requires that driver active, Niri, sudo and one compatible USB32HDES
+at 1080p. Save your work, run `./nv12.sh --live` on the main display and
+reconnect USB when prompted at the start and end. Watch the LG for color
+bars, grayscale, reversed colors and colors with a horizontal white stripe.
+If interrupted, use `./nv12.sh --back` to recover the system driver.
+
+**Resultado 0.2.17.1.** En el USB32HDES se vieron los cuatro patrones
+NV12 a 1080p, con cuatro respuestas y una restauración BGR24. Falta medir
+vídeo continuo, calidad de texto y consumo.
+
+**0.2.17.1 result.** The USB32HDES displayed all four 1080p NV12 patterns
+with four matching replies and one BGR24 restoration. Continuous video,
+text quality and power consumption remain untested.
+
+### Vulkan Compute · 0.2.18 (experimental)
+
+**Español**. Ejecuta `./vulkan.sh` para comprobar la GPU y compilar el
+módulo sin cambiar la pantalla. El conversor usa Vulkan 1.0, descarta
+dispositivos de software identificados como CPU y verifica cada byte de un
+cuadro sintético frente a una referencia por CPU. Si falla, conserva BGR24.
+Probado localmente con RADV en Vega 8. Falta verificar Intel y NVIDIA.
+
+Para medir el dispositivo, guarda tu trabajo y ejecuta `./vulkan.sh --live`
+desde la pantalla principal. Requiere Niri, sudo, un único USB32HDES, el
+módulo de NixOS cargado y el contador de energía de paquete. Reconecta el
+USB cuando se indique al principio y al final. Mantén el mismo vídeo en
+el LG a 1080p durante 25 s. Compara 10 s de BGR24 con 10 s de NV12
+(limitado a 30 envíos/s). Revisa la fluidez y los bordes del texto de color.
+Si se interrumpe, ejecuta `./vulkan.sh --back`.
+
+La GPU del equipo convierte la copia BGR24 del escritorio a NV12. El
+adaptador recibe 3,11 MB por cuadro y gestiona la salida HDMI. La CPU
+todavía prepara BGR24 y mueve datos entre procesos. Las imágenes se
+procesan localmente en memoria. Los vatios corresponden al paquete del
+procesador y los cuadros/s cuentan envíos USB. Compara también julios por
+cuadro si las tasas difieren.
+
+**English**. Run `./vulkan.sh` to check the GPU and build the module
+without switching displays. The Vulkan 1.0 converter skips CPU devices
+and checks every byte of a synthetic frame against a CPU reference.
+Failure leaves BGR24 active. Tested locally with RADV on Vega 8.
+Intel and NVIDIA remain unverified.
+
+Save your work and run `./vulkan.sh --live` from the primary display.
+This requires Niri, sudo, one USB32HDES, the loaded NixOS driver and a
+package energy counter. Reconnect USB when prompted at the start and end.
+Play the same video on the 1080p LG for 25 seconds. The trial measures
+10 seconds each of BGR24 and NV12 (capped at 30 submissions/s). Check motion
+and colored text edges. If interrupted, run `./vulkan.sh --back`.
+
+The host GPU converts the desktop BGR24 cache to NV12. The adapter
+receives 3.11 MB per frame and drives HDMI. The CPU still prepares BGR24
+and moves data between processes. Frames are processed locally in memory.
+Power measures the processor package and frame rates count USB submissions.
+Compare joules per frame as well when rates differ.
+
+**Resultado 0.2.18**. Vídeo normal a 1080p, 282 respuestas de 282 envíos.
+El tráfico bajó de 240,1 a 74,8 MB/s, pero la potencia del paquete subió de
+8,62 a 11,36 W y la cadencia bajó de 38,6 a 24,0 envíos/s. Se recomienda
+mantener BGR24. [Mediciones y límites de la prueba](docs/protocolo.md#primera-prueba-de-vídeo-continuo-en-el-usb32hdes).
+
+**0.2.18 result**. Video looked normal at 1080p with 282 replies for 282
+submissions. Traffic fell from 240.1 to 74.8 MB/s, while package power rose
+from 8.62 to 11.36 W and submissions fell from 38.6 to 24.0 per second.
+Keep BGR24 for daily use. [Measurements and limitations in Spanish](docs/protocolo.md#primera-prueba-de-vídeo-continuo-en-el-usb32hdes).
+
+### 0.2.19 · Primera captura de 32 bits / First 32-bit capture
+
+La 0.2.19 usó `trigger6_rawvk`. La GPU
+convierte los píxeles de 32 bits de DRM a NV12. Se evita preparar BGR24
+en cada actualización y se usa memoria compartida entre procesos.
+Aún hay copias por CPU. El contador DMA-BUF describe la entrada a DRM.
+La recuperación sigue disponible con `./vulkan.sh --back`.
+
+Version 0.2.19 used `trigger6_rawvk`. The GPU
+converts 32-bit DRM pixels to NV12, skipping per-update BGR24 conversion.
+The processes share memory. CPU copies remain and the DMA-BUF counter
+describes DRM input. Use `./vulkan.sh --back` for recovery.
+
+### 0.2.20 · Copia paralela / Parallel copy
+
+La 0.2.19 bajó de 35,9 a 9,2 envíos/s al activar NV12. La 0.2.20
+(`trigger6_wcvk`) prueba la copia en paralelo con `drm_memcpy_from_wc`
+y mide por separado la espera del bloqueo. Ejecuta `./vulkan.sh` para
+verificar la compilación y la GPU. Para medir el vídeo, sigue las
+precauciones de la sección 0.2.18 y ejecuta `./vulkan.sh --live`.
+Usa `./vulkan.sh --back` si se interrumpe. BGR24 sigue siendo la opción
+recomendada para uso diario.
+
+Version 0.2.19 dropped from 35.9 to 9.2 submissions/s when NV12 was enabled.
+Version 0.2.20 (`trigger6_wcvk`) tests parallel copies with
+`drm_memcpy_from_wc` and measures lock contention separately. Run
+`./vulkan.sh` to check the build and GPU. For live video, follow the
+precautions in the 0.2.18 section and run `./vulkan.sh --live`.
+Use `./vulkan.sh --back` if interrupted. BGR24 remains recommended for daily use.
+
+### 0.2.21 · Prueba actual / Current trial
+
+La 0.2.20 logró 29,8 envíos/s en NV12 sin congelaciones. La CPU global
+bajó de 67,3 % a 54,7 % y la potencia del paquete subió de 10,07 a 12,04 W.
+Apareció un artefacto breve al entrar y salir de NV12. La 0.2.21
+(`trigger6_slots`) separa las regiones de memoria de BGR24 y NV12 para
+investigar el problema. En la prueba con el USB32HDES y el LG, ambas
+transiciones se vieron sin artefactos. El paquete registró 9,75 W en NV12 y
+9,98 W en BGR24 en una prueba corta. Con `./vulkan.sh --live`, observa ambos cambios
+de formato. Sigue las precauciones indicadas en la sección 0.2.18.
+Recuperación con `./vulkan.sh --back`.
+
+Version 0.2.20 reached 29.8 NV12 submissions/s without freezing. System CPU
+usage fell from 67.3% to 54.7% while package power rose from 10.07 to 12.04 W.
+A brief artifact appeared at both format changes. Version 0.2.21
+(`trigger6_slots`) assigns separate memory regions to BGR24 and NV12 to
+test for overlap. Both transitions appeared artifact-free on the tested
+USB32HDES and LG monitor. Package power was 9.75 W in NV12 and
+9.98 W in BGR24 in one short trial.
+Watch both transitions during `./vulkan.sh --live`.
+Follow the precautions in section 0.2.18. Recover with `./vulkan.sh --back`.
+
+### NV12 a 30 y 60 / NV12 at 30 and 60
+
+Guarda el trabajo y ejecuta `./vulkan.sh --live60` en la pantalla principal.
+Sigue los avisos de sudo y reconexión USB. Cuando se solicite, deja un vídeo
+1080p de 60 fps en el LG durante 30 segundos. Se comparan dos límites de
+envío NV12 con una breve vuelta a BGR24 entre ellos. En la fase de 60,
+observa si hay tirones y revisa el p95 de los intervalos entre respuestas.
+Para repetir la comparación original BGR24/NV12 usa `./vulkan.sh --live`.
+Si se interrumpe, ejecuta `./vulkan.sh --back`.
+
+Save your work and run `./vulkan.sh --live60` on the primary display.
+Follow the sudo and USB reconnection prompts. When prompted, keep a
+1080p60 video playing on the LG for 30 seconds. The two NV12 rate limits
+are separated by a brief return to BGR24. During the 60 phase, check for
+stutter and review the p95 interval between replies. Use
+`./vulkan.sh --live` for the original BGR24/NV12 comparison and
+`./vulkan.sh --back` for recovery.
+
+### 0.2.22 · Modo adaptativo experimental / Experimental adaptive mode
+
+Con la 0.2.21 a 1080p, el límite de 60 llegó a 58,5 envíos/s y 11,94 W
+de paquete, frente a 29,9 envíos/s y 10,95 W con límite de 30. El adaptador
+respondió a los 701 envíos de la fase rápida. La 0.2.22 omite imágenes
+idénticas antes de despertar Vulkan. El controlador diario sigue en BGR24.
+
+Guarda tu trabajo, usa la pantalla principal y ejecuta
+`./vulkan.sh --adaptive`. Sigue los avisos de sudo y reconexión USB. Al
+pedir Intro, reproduce vídeo 1080p60 en el LG. Pausa y reanuda al recibir
+los avisos. Dispones de cuatro segundos para cada cambio. Se miden tres
+ventanas de diez segundos dentro de una sola sesión de 42 s. Si se
+interrumpe, usa `./vulkan.sh --back`.
+
+At 1080p, version 0.2.21 reached 58.5 submissions/s at 11.94 W package power
+with the 60 cap, compared with 29.9 submissions/s at 10.95 W with the 30
+cap. The adapter acknowledged all 701 fast-phase submissions. Version
+0.2.22 skips identical updates before waking Vulkan. The daily driver
+still uses BGR24.
+
+Save your work and run `./vulkan.sh --adaptive` on the primary display.
+Follow the sudo and USB reconnection prompts. Play 1080p60 video on the LG
+when asked to press Enter. Pause and resume when prompted, allowing four
+seconds for each change. The 42-second session includes three ten-second
+measurement windows. Use `./vulkan.sh --back` if interrupted.

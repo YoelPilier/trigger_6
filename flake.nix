@@ -41,6 +41,18 @@
               ${self.packages.${system}.jpeg-test}/bars.jpg \
               ${self.packages.${system}.stream}/bin/trigger6-stream > "$out/trigger6_steps_data.h"
           '';
+          vulkan = import ./vulkan.nix { inherit pkgs; };
+          vk-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            jpegFixture = self.packages.${system}.jpeg-test;
+            nv12 = true;
+            vk = true;
+          };
+          nv12-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            jpegFixture = self.packages.${system}.jpeg-test;
+            nv12 = true;
+          };
           rgb32-module = pkgs.callPackage ./package.nix {
             inherit (pkgs.linuxPackages) kernel;
             rgb32 = true;
@@ -83,6 +95,9 @@
               { hardware.trigger6.enable = true; system.stateVersion = "26.05"; }
             ];
           };
+          accelerated = host.extendModules {
+            modules = [ { hardware.trigger6.vulkan.enable = true; } ];
+          };
           softwareHost = host.extendModules {
             modules = [{
               hardware.trigger6 = {
@@ -95,7 +110,7 @@
           moduleFor = machine: nixpkgs.lib.findFirst (pkg: (pkg.pname or "") == "trigger6")
             (throw "Missing trigger6 kernel module") machine.config.boot.extraModulePackages;
         in {
-          inherit (self.packages.${system}) stream stream-module steps-module cursor-module rgb32-module;
+          inherit (self.packages.${system}) stream stream-module steps-module cursor-module rgb32-module nv12-module vulkan vk-module;
           jpeg-module = self.packages.${system}.jpeg-module;
           jpeg-test = self.packages.${system}.jpeg-test;
           trigger6 = self.packages.${system}.default;
@@ -104,6 +119,12 @@
               host.config.boot.extraModprobeConfig;
             assert (moduleFor host).drvPath == self.packages.${system}.default.drvPath;
             moduleFor host;
+          nixos-vulkan =
+            assert !(host.config.systemd.services ? trigger6-vulkan);
+            assert accelerated.config.systemd.services.trigger6-vulkan.serviceConfig.User == "trigger6-vk";
+            assert (moduleFor accelerated).version == "0.2.23";
+            assert nixpkgs.lib.hasInfix "trigger6nv12" accelerated.config.services.udev.extraRules;
+            moduleFor accelerated;
           nixos-software-cursor =
             assert nixpkgs.lib.hasInfix "options trigger6 workers=2 partial=0 skip_unchanged=0"
               softwareHost.config.boot.extraModprobeConfig;
@@ -111,6 +132,7 @@
             moduleFor softwareHost;
           stream-measure = pkgs.runCommand "trigger6-stream-measure-test" { } ''
             cp ${./tools/stream_measure.py} stream_measure.py
+            cp ${./tools/vk_bridge.py} vk_bridge.py
             PYTHONPATH=. ${pkgs.python3}/bin/python3 ${./tests/test_stream_measure.py}
             touch "$out"
           '';
@@ -134,8 +156,11 @@
           '';
           layout = pkgs.runCommandCC "trigger6-layout" { } ''
             cp ${./trigger6_layout.h} trigger6_layout.h
+            cp ${./trigger6_nv12.h} trigger6_nv12.h
             cc -O2 -Wall -Wextra -Werror -UNDEBUG ${./tests/layout.c} -I. -o check
             ./check
+            cc -O2 -Wall -Wextra -Werror -UNDEBUG -DTRIGGER6_VK ${./tests/layout.c} -I. -o check-stream
+            ./check-stream
             touch "$out"
           '';
         });

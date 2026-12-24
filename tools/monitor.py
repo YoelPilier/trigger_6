@@ -35,6 +35,8 @@ def monitor(device, seconds, mode, stop_on_error=False):
         old_timing = list(map(int, read(timing).split()))
     if stats:
         previous = list(map(int, read(stats).split()))
+        if stop_on_error and previous[3]:
+            raise SystemExit(f"El controlador ya registró {previous[3]} errores USB antes del muestreo.")
     elif mode:
         width, height = map(int, mode.lower().split("x"))
         if not (0 < width <= 4096 and 0 < height <= 4096):

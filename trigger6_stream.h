@@ -7,20 +7,54 @@
 
 #define T6_RAW_SIZE (1920U * 1080 * 3)
 #define T6_SLOT (1024U * 1024)
+#ifdef TRIGGER6_VK
+#define T6_XRGB (T6_NV_Y * 4)
+#define T6_PARTS DIV_ROUND_UP(T6_NV_PACKET, TRIGGER6_MAX_TRANSFER_LENGTH)
+static_assert(T6_NV_PACKET <= T6_RAW_SIZE);
+#else
 #define T6_PARTS DIV_ROUND_UP(T6_SLOT, TRIGGER6_MAX_TRANSFER_LENGTH)
+#endif
 #define T6_TIMEOUT msecs_to_jiffies(500)
 
 struct t6_encoder {
 	struct trigger6_device *dev;
 	struct mutex io;
 	u8 *buffer;
+#ifdef TRIGGER6_VK
+	u8 *snapshot;
+#endif
 	struct urb *session[T6_PARTS], *payload[T6_PARTS];
 	bool awaiting;
 };
 
+#ifndef TRIGGER6_VK
 static_assert(TRIGGER6_PIXEL_ADDRESS + T6_RAW_SIZE <= TRIGGER6_JPEG_ADDRESS);
 static_assert(TRIGGER6_JPEG_ADDRESS + T6_SLOT <= TRIGGER6_NV12_Y);
 static_assert(TRIGGER6_NV12_END <= 16 * T6_SLOT);
+#endif
+
+#ifdef TRIGGER6_VK
+/* One full BGR conversion on exit, before DRM resumes incremental updates. */
+static void t6_rebuild_cache(struct trigger6_device *dev)
+{
+	unsigned int i, j;
+	const u8 *src = dev->snapshot;
+
+	for (i = 0; i < dev->count; i++) {
+		struct trigger6_chunk *chunk = &dev->chunks[i];
+		u8 *dst = chunk->payload->transfer_buffer;
+		unsigned int pixels = drm_rect_height(&chunk->strip) * T6_NV_WIDTH;
+
+		if (!i)
+			dst += TRIGGER6_HEADER_SIZE;
+		for (j = 0; j < pixels; j++, src += 4, dst += 3) {
+			dst[0] = src[dev->swap_rb ? 2 : 0];
+			dst[1] = src[1];
+			dst[2] = src[dev->swap_rb ? 0 : 2];
+		}
+	}
+}
+#endif
 
 static void t6_restore(struct trigger6_device *dev)
 {
@@ -33,6 +67,10 @@ static void t6_restore(struct trigger6_device *dev)
 	wake_up_all(&dev->changed);
 	if (!dev->valid || !dev->chunks)
 		return;
+#ifdef TRIGGER6_VK
+	if (dev->snapshot_valid)
+		t6_rebuild_cache(dev);
+#endif
 	if (trigger6_drain_trial(dev, trigger6_send_cached(dev, false, &bytes))) {
 		drm_err(&dev->drm, "BGR24 restore failed\n");
 		return;
@@ -72,7 +110,22 @@ static void t6_encoder_free(struct t6_encoder *enc)
 		usb_free_urb(enc->payload[i]);
 	}
 	vfree(enc->buffer);
+#ifdef TRIGGER6_VK
+	vfree(enc->snapshot);
+#endif
 	kfree(enc);
+}
+
+static bool t6_access_allowed(struct file *file)
+{
+#ifdef TRIGGER6_SERVICE
+	/* The installed node is mode 0600, assigned by udev to the dedicated
+	 * system service. Keep the trial devices restricted to administrators.
+	 */
+	return uid_eq(current_euid(), file_inode(file)->i_uid);
+#else
+	return capable(CAP_SYS_ADMIN);
+#endif
 }
 
 static int t6_open(struct inode *inode, struct file *file)
@@ -83,7 +136,7 @@ static int t6_open(struct inode *inode, struct file *file)
 	int idx, ret = -ENOMEM;
 	unsigned int i;
 
-	if (!capable(CAP_SYS_ADMIN) || (file->f_flags & O_ACCMODE) != O_RDWR)
+	if (!t6_access_allowed(file) || (file->f_flags & O_ACCMODE) != O_RDWR)
 		return -EPERM;
 	if (!drm_dev_enter(&dev->drm, &idx))
 		return -ENODEV;
@@ -91,12 +144,32 @@ static int t6_open(struct inode *inode, struct file *file)
 		drm_dev_exit(idx);
 		return -EBUSY;
 	}
+#ifdef TRIGGER6_SERVICE
+	/* Avoid allocating a new frame pool on every poll before modeset. */
+	mutex_lock(&dev->trial_lock);
+	if (atomic64_read(&dev->usb_errors))
+		ret = -EIO;
+	else if (!dev->valid || dev->width != 1920 || dev->height != 1080 ||
+		 atomic64_read(&dev->frames) < 3)
+		ret = -EAGAIN;
+	else
+		ret = 0;
+	mutex_unlock(&dev->trial_lock);
+	if (ret)
+		goto fail;
+	ret = -ENOMEM;
+#endif
 	enc = kzalloc(sizeof(*enc), GFP_KERNEL);
 	if (!enc)
 		goto fail;
 	enc->dev = dev;
 	mutex_init(&enc->io);
 	enc->buffer = vmalloc(T6_RAW_SIZE);
+#ifdef TRIGGER6_VK
+	enc->snapshot = vzalloc(T6_XRGB);
+	if (!enc->snapshot)
+		goto free;
+#endif
 	if (!enc->buffer)
 		goto free;
 	for (i = 0; i < T6_PARTS; i++) {
@@ -126,7 +199,13 @@ static int t6_open(struct inode *inode, struct file *file)
 	dev->jpeg_cursor = 0;
 	dev->streaming = true;
 	dev->generation++;
+#ifdef TRIGGER6_VK
+	dev->snapshot = enc->snapshot;
+	dev->snapshot_valid = false;
+	dev->consumed = dev->generation;
+#else
 	dev->consumed = dev->generation - 1;
+#endif
 	t6_heartbeat(dev);
 	mutex_unlock(&dev->trial_lock);
 	drm_dev_exit(idx);
@@ -145,10 +224,16 @@ static ssize_t t6_read(struct file *file, char __user *buf, size_t size, loff_t 
 {
 	struct t6_encoder *enc = file->private_data;
 	struct trigger6_device *dev = enc->dev;
-	unsigned int i, offset = 0;
 	int idx, ret;
+#ifndef TRIGGER6_VK
+	unsigned int i, offset = 0;
+#endif
 
-	if (size != T6_RAW_SIZE || !capable(CAP_SYS_ADMIN))
+#ifdef TRIGGER6_VK
+	if (size != T6_XRGB + 1 || !t6_access_allowed(file))
+#else
+	if (size != T6_RAW_SIZE || !t6_access_allowed(file))
+#endif
 		return -EINVAL;
 	if (!drm_dev_enter(&dev->drm, &idx))
 		return -ENODEV;
@@ -171,6 +256,15 @@ static ssize_t t6_read(struct file *file, char __user *buf, size_t size, loff_t 
 		ret = -EAGAIN;
 		goto unlock;
 	}
+#ifdef TRIGGER6_VK
+	ret = -EFAULT;
+	if (dev->snapshot_valid && !copy_to_user(buf, enc->snapshot, T6_XRGB) &&
+	    !put_user((u8)dev->swap_rb, buf + T6_XRGB)) {
+		dev->consumed = dev->generation;
+		enc->awaiting = true;
+		ret = size;
+	}
+#else
 	for (i = 0; i < dev->count; i++) {
 		struct urb *urb = dev->chunks[i].payload;
 		unsigned int skip = i ? 0 : TRIGGER6_HEADER_SIZE;
@@ -195,6 +289,7 @@ static ssize_t t6_read(struct file *file, char __user *buf, size_t size, loff_t 
 		ret = offset;
 	}
 	goto done;
+#endif
 unlock:
 	mutex_unlock(&dev->trial_lock);
 done:
@@ -203,6 +298,28 @@ done:
 	return ret;
 }
 
+#ifdef TRIGGER6_VK
+static int t6_encode_submit(struct t6_encoder *enc, unsigned int size)
+{
+	struct trigger6_device *dev = enc->dev;
+	struct t6_cached_parts cached = {enc->session, enc->payload};
+	unsigned int i = dev->sequence++;
+	int ret;
+
+	dev->steps_sent = 0;
+	ret = t6_nv_send_wait(dev, i, enc->buffer, &cached);
+	if (dev->steps_sent) {
+		atomic64_inc(&dev->jpeg_sent);
+		atomic64_add(T6_NV_PACKET, &dev->payload_bytes);
+		atomic64_inc(&dev->frames);
+	}
+	if (!ret) {
+		atomic64_inc(&dev->jpeg_replied);
+		t6_heartbeat(dev);
+	}
+	return ret;
+}
+#else
 static int t6_encode_submit(struct t6_encoder *enc, unsigned int size)
 {
 	struct trigger6_device *dev = enc->dev;
@@ -274,15 +391,23 @@ static int t6_encode_submit(struct t6_encoder *enc, unsigned int size)
 	return ret;
 }
 
+#endif
+
 static ssize_t t6_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
 {
 	struct t6_encoder *enc = file->private_data;
 	struct trigger6_device *dev = enc->dev;
 	u8 *jpeg = enc->buffer + TRIGGER6_HEADER_SIZE;
 	int idx, ret = -EPROTO;
+#ifdef TRIGGER6_VK
+	u64 start, acquired;
 
-	if (size < 617 || size > T6_SLOT - 2048 || !capable(CAP_SYS_ADMIN))
+	if (size != T6_NV_SIZE || !t6_access_allowed(file))
 		return -EINVAL;
+#else
+	if (size < 617 || size > T6_SLOT - 2048 || !t6_access_allowed(file))
+		return -EINVAL;
+#endif
 	if (!drm_dev_enter(&dev->drm, &idx))
 		return -ENODEV;
 	mutex_lock(&enc->io);
@@ -291,6 +416,7 @@ static ssize_t t6_write(struct file *file, const char __user *buf, size_t size, 
 	ret = -EFAULT;
 	if (copy_from_user(jpeg, buf, size))
 		goto done;
+#ifndef TRIGGER6_VK
 	/* Accept only the specific JFIF layout emitted by our TurboJPEG helper. */
 	ret = -EINVAL;
 	if (memcmp(jpeg, "\xff\xd8\xff\xe0", 4) ||
@@ -298,11 +424,21 @@ static ssize_t t6_write(struct file *file, const char __user *buf, size_t size, 
 	    memcmp(jpeg + size - 2, "\xff\xd9", 2) ||
 	    memcmp(jpeg + 158, "\xff\xc0\x00\x11\x08\x04\x38\x07\x80\x03\x01\x22", 12))
 		goto done;
+#else
+	start = ktime_get_ns();
+#endif
 	mutex_lock(&dev->trial_lock);
+#ifdef TRIGGER6_VK
+	acquired = ktime_get_ns();
+#endif
 	ret = -EPIPE;
 	if (dev->streaming && dev->valid) {
 		ret = t6_encode_submit(enc, size);
 		if (!ret) {
+#ifdef TRIGGER6_VK
+			atomic64_add(acquired - start, &dev->jpeg_lock_ns);
+			atomic64_add(ktime_get_ns() - acquired, &dev->jpeg_bulk_ns);
+#endif
 			enc->awaiting = false;
 			ret = size;
 		} else {
@@ -347,7 +483,13 @@ void trigger6_stream_init(struct trigger6_device *dev)
 {
 	INIT_DELAYED_WORK(&dev->fallback, t6_watchdog);
 	dev->bridge.minor = MISC_DYNAMIC_MINOR;
+#ifdef TRIGGER6_SERVICE
+	dev->bridge.name = "trigger6nv12";
+#elif defined(TRIGGER6_VK)
+	dev->bridge.name = "trigger6-adaptive";
+#else
 	dev->bridge.name = "trigger6-plane30";
+#endif
 	dev->bridge.fops = &t6_stream_ops;
 	dev->bridge.mode = 0600;
 	dev->registered = !misc_register(&dev->bridge);

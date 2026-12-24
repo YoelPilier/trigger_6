@@ -60,6 +60,31 @@ struct trigger6_clip {
 	unsigned int left, top, right, bottom;
 };
 
+/* Input has already been copied out of the WC mapping. Never compare
+ * device memory directly or skip a changed byte, including the last pixel.
+ */
+static inline int trigger6_snapshot_merge(unsigned char *dst, const unsigned char *src,
+					 unsigned int len)
+{
+	if (!memcmp(dst, src, len))
+		return 0;
+	memcpy(dst, src, len);
+	return 1;
+}
+
+/* Expand 32-bit snapshot reads to 64-byte boundaries within the row.
+ * Workers own disjoint rows, even when adjacent clips overlap.
+ */
+static inline struct trigger6_clip trigger6_snapshot_clip(struct trigger6_clip c,
+							  unsigned int width)
+{
+	c.left &= ~15U;
+	c.right = (c.right + 15U) & ~15U;
+	if (c.right > width)
+		c.right = width;
+	return c;
+}
+
 struct trigger6_damage {
 	unsigned int first, end, count;
 	struct trigger6_clip clips[TRIGGER6_MAX_CLIPS];

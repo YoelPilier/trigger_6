@@ -428,3 +428,305 @@ coste de CPU y no garantiza un ahorro en todas las cargas.
 las omisiones por intervalo. `skipped_frames` cuenta las actualizaciones
 descartadas tras comparar píxeles. Una actualización exclusiva del plano de
 cursor puede evitar la preparación del cuadro sin incrementar ese contador.
+
+### 0.2.17 · Patrones NV12 y rotación de tres búferes
+
+En la traza de Windows del JUA365 descrita arriba, el analizador
+`python3 tools/inspect_capture.py --timeline ruta.pcapng.gz` valida cinco
+cabeceras NV12 completas. Las secuencias 94, 96, 98, 100 y 102 tienen eventos
+de tipo 4 con el mismo número. Usan comando 3, formato de origen y destino
+6, pasos de 3840 bytes y 2160 filas de luminancia. Las direcciones de
+sesión siguen el orden 0, 0xc55560, 0x18aaac0, 0, 0xc55560. Los dos
+conectores estaban habilitados. El analizador comprueba los campos y los
+tamaños, sin reconstruir los píxeles originales a partir de RGB.
+
+La implementación de [ramifriedman](https://github.com/ramifriedman/mct-t6-linux/blob/master/kernel/trigger6_drv.c)
+rota tres posiciones para NV12 en la salida secundaria. Para el USB32HDES
+se toma la cabecera de Windows, incluida la segunda copia de la dirección
+Y en el desplazamiento 28. La prueba usa la salida 0 y escala el formato a
+1920 × 1080. Las bases de 0, 4 y 8 MiB dejan los tres cuadros por debajo de
+12 MiB. En cada base hay 48 bytes de cabecera, 2 073 600 de Y y 1 036 800 de
+UV intercalados. Las direcciones de la traza 4K no se escriben en el StarTech.
+
+`trigger6_nv12` reutiliza el mecanismo de patrones fijos y los controles de
+identidad del ensayo JPEG. Los nombres de sysfs `jpeg_trial` y `jpeg_steps`
+se conservan para el módulo de prueba. El contenido transmitido es NV12
+sin JPEG. El módulo espera a que termine cada envío y llegue la respuesta
+con la misma secuencia. Mantiene el patrón 1,2 segundos antes del siguiente.
+Se ensayan grises, barras de color, barras invertidas y una franja blanca
+sobre las barras al reutilizar la primera posición. Después se intenta
+restaurar el cuadro BGR24 del escritorio. La primera y segunda posiciones
+se solapan con la memoria del modo BGR24, que permanece pausado durante el
+ensayo. El controlador conserva su copia en el equipo.
+
+Esta secuencia comprueba la selección de direcciones con un solo cuadro
+pendiente. No demuestra presentación simultánea, sincronización vertical,
+rendimiento en vídeo ni ahorro de energía. No necesita Vulkan ni una GPU
+de una marca determinada.
+
+#### Primer resultado y revisión 0.2.17.1
+
+En HDMI-A-10, la 0.2.17 completó un envío NV12 y el usuario vio la escala
+de grises. La lectura de la confirmación devolvió EPROTO. Al no validar
+la secuencia, el controlador omitió las otras tres imágenes y completó una
+restauración BGR24. El contador de errores de vídeo solo cubre el extremo
+bulk. Puede permanecer a cero cuando falla el extremo de interrupción.
+Después de reconectar, el kernel confirmó la 0.2.15 en HDMI-A-11.
+
+El analizador correlaciona el identificador USB de cada lectura del extremo
+0x83 con su finalización y la secuencia de vídeo. En Windows la lectura
+empezó 57048, 188425, 246385, 124512 y 178918 microsegundos antes del
+primer fragmento de las secuencias NV12 94, 96, 98, 100 y 102. Estos tiempos
+no son demoras que el controlador deba introducir. Solo indican que ya había
+una lectura pendiente. La traza por sí sola no explica el error del LG.
+
+La revisión temporal `trigger6_nvack` inicia la lectura antes de enviar los
+píxeles. Admite un reintento de lectura por EPROTO dentro de la ventana de
+350 ms posterior al envío y exige tipo 4 y secuencia coincidente. Cancela la
+lectura pendiente antes de liberar la memoria. Cambia el orden a colores,
+grises, colores invertidos y colores con franja blanca. Mantiene visible el
+patrón durante 1,2 s incluso cuando el envío termina y falla la respuesta.
+
+En la segunda prueba, los contadores del módulo `trigger6_nvack` indicaron
+cuatro envíos NV12, cuatro respuestas de secuencia y una restauración BGR24.
+El registro del kernel no mostró reintentos por EPROTO. Tras reconectar se
+verificó la 0.2.15 en HDMI-A-14 sin errores USB en la muestra posterior.
+Una ejecución satisfactoria no aísla la causa del fallo anterior.
+
+El usuario confirmó los cuatro patrones en HDMI-A-13, incluida la franja
+blanca al regresar a la primera dirección. Queda validada la presentación
+de patrones NV12 a 1080p con rotación 0, 4, 8, 0 MiB en esta unidad.
+
+### Flujo NV12 experimental 0.2.18
+
+El nodo privado `/dev/trigger6-vk` exige CAP_SYS_ADMIN y apertura exclusiva.
+Cada lectura entrega un cuadro BGR24 de 6 220 800 bytes. La escritura
+siguiente acepta exactamente 3 110 400 bytes de píxeles. El kernel construye
+la cabecera, elige la dirección entre tres espacios de 4 MiB, reutiliza
+31 pares de URB y espera el evento de secuencia en 0x83. Solo hay un cuadro
+pendiente. Los contadores de envío, respuesta y restauración reutilizan el
+atributo `jpeg_stats` del puente experimental. El flujo usa NV12 sin JPEG.
+
+El shader procesa bloques de 4 × 2 píxeles en enteros con matriz BT.601
+de rango limitado. El submuestreo 4:2:0 promedia cada grupo de 2 × 2 antes
+de redondear. La coincidencia con la referencia en CPU comprueba el cálculo,
+pero la interpretación de la matriz por el adaptador y la legibilidad del
+texto requieren inspección visual.
+
+En dos ejecuciones sintéticas de 60 cuadros con RADV en Vega 8, el tiempo
+medio por cuadro fue 2,55 y 3,47 ms, incluidas copias de entrada y salida.
+La medición excluye el trabajo de DRM, los canales entre procesos y USB.
+El límite de 30 envíos/s se aplica solo a NV12. Un descenso de vatios puede
+deberse a menos cuadros procesados. Para comparar a igualdad de trabajo
+hay que controlar también la cadencia y la escena.
+
+#### Primera prueba de vídeo continuo en el USB32HDES
+
+NixOS, Linux 6.18.70, Niri, Vega 8 con RADV, 1080p y USB a 5 Gb/s.
+Ambas ventanas de 10,1 s corresponden al módulo experimental 0.2.18.
+La referencia BGR24 se midió antes de activar el puente Vulkan.
+
+| Modo | CPU global | Potencia del paquete | Envíos/s | MB/s USB | J del paquete por envío |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BGR24 | 51,7 % | 8,62 W | 38,6 | 240,1 | 0,223 |
+| Vulkan NV12 | 69,3 % | 11,36 W | 24,0 | 74,8 | 0,473 |
+
+El vídeo se vio normal. En el ensayo completo hubo 282 envíos NV12 y
+282 respuestas, sin errores USB en las ventanas medidas. El controlador
+restauró BGR24 una vez. Tras reconectar, el módulo de NixOS quedó activo
+en HDMI-A-17. La prueba sintética previa midió 3,03 ms por cuadro.
+
+La energía por envío se estima dividiendo vatios entre envíos/s. Incluye
+otras cargas del paquete y excluye el consumo directo del adaptador.
+NV12 reduce a la mitad los bytes por cuadro. La caída del 68,8 % en MB/s
+incluye la menor cadencia. Los contadores no miden cuadros presentados.
+
+En esta revisión, trigger6_convert_frame prepara BGR24 antes de comprobar
+dev->streaming. El puente copia ese cuadro al proceso auxiliar y lo pasa al
+conversor por una tubería. Conviene medir una ruta desde el formato original
+de DRM a NV12 y comparar con una escena repetible a la misma cadencia.
+
+#### 0.2.19 · Prueba de formato DRM de 32 bits
+
+El módulo de prueba se llama `trigger6_rawvk`. Durante la sesión captura
+los píxeles de la vista DRM ya mapeada mientras el plano sigue siendo
+válido. Copia el primer cuadro completo, después los rectángulos dañados
+y de nuevo el cuadro completo si cambia el orden de canales. Al cerrar
+reconstruye BGR24 desde la última copia antes de enviar el escritorio.
+
+El nodo privado `/dev/trigger6-rawvk` exige CAP_SYS_ADMIN para abrir,
+leer y escribir. Una lectura entrega 8 294 400 bytes de píxeles seguidos
+por un byte que indica si el shader debe intercambiar rojo y azul.
+Un memfd de tamaño fijo contiene esa entrada y, tras la conversión,
+3 110 400 bytes de salida NV12 en la misma posición. El socket local
+solo intercambia avisos de un byte. El proceso Vulkan se ejecuta con el
+usuario del escritorio y el auxiliar privilegiado termina tras la prueba.
+
+`snapshot_stats` registra actualizaciones capturadas, cuántas llegaron
+como objetos GEM importados y nanosegundos acumulados de acceso y copia.
+Una importación en DRM no implica que Vulkan importe el mismo DMA-BUF.
+El experimento sigue haciendo copias en RAM. El dato permite decidir
+si merece la pena investigar la importación directa con sincronización
+explícita. Los tiempos de captura y conversión pueden solaparse.
+
+#### Resultado 0.2.19 y prueba 0.2.20
+
+En la misma ejecución a 1080p, el usuario observó vídeo lento en NV12.
+El adaptador respondió a 106 de 106 envíos durante la prueba completa.
+Se registró una restauración BGR24 y el sistema volvió a HDMI-A-20.
+
+| Ventana de 10,1 s | CPU global | Potencia del paquete | Envíos/s | MB/s USB | J del paquete por envío |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BGR24 | 71,6 % | 10,49 W | 35,9 | 223,1 | 0,292 |
+| NV12 | 59,3 % | 9,49 W | 9,2 | 28,8 | 1,032 |
+
+Las 167 actualizaciones DRM usaron objetos GEM importados. El acceso y
+la copia en un solo hilo ocuparon 64,22 ms por actualización en promedio.
+La conversión y la comunicación con Vulkan ocuparon 4,19 ms por envío.
+Los 70,03 ms de escritura incluían la espera del bloqueo compartido con
+la copia, la preparación de los paquetes, el envío y la respuesta. No se
+puede deducir la latencia del adaptador por separado con esa medición.
+
+La 0.2.20 usa hasta cuatro trabajadores para copiar franjas independientes
+con `drm_memcpy_from_wc`. Amplía cada región horizontal a múltiplos de
+16 píxeles dentro de la fila. Respeta el paso de fila del framebuffer y
+agrupa filas completas contiguas. Mantiene el mismo límite de 30 envíos/s.
+En esta variante `jpeg_times` contiene nanosegundos acumulados de preparación
+y envío con respuesta, un campo reservado a cero y la espera de `trial_lock`
+en escrituras exitosas. La medición del auxiliar incluye también el traslado
+de NV12 al kernel. El acceso a DMA-BUF sigue mediado por la CPU.
+
+#### Resultado 0.2.20 y transiciones de formato
+
+En el USB32HDES a 1080p, la reproducción NV12 alcanzó el límite práctico de
+30 envíos/s. El usuario observó un pequeño artefacto al inicio y al final de
+la medición, sin congelaciones. Hubo 359 respuestas a 359 envíos, una
+restauración y cero errores USB registrados en las dos ventanas de 10,1 s.
+
+| Modo | CPU global | Potencia del paquete | Envíos/s | MB/s USB | J del paquete por envío |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BGR24 | 67,3 % | 10,07 W | 37,2 | 231,4 | 0,271 |
+| NV12 | 54,7 % | 12,04 W | 29,8 | 92,7 | 0,404 |
+
+Las 719 actualizaciones llegaron por DMA-BUF. El acceso y la copia
+promediaron 0,81 ms por actualización. La espera del bloqueo en escritura
+fue 0,06 ms por envío, la preparación USB con respuesta 9,22 ms y Vulkan
+con comunicación entre procesos 4,48 ms. El paquete consumió 1,97 W más
+en NV12. Las mediciones incluyen otras cargas y las cadencias son distintas.
+
+La 0.2.20 empezó en la base de 0 MiB y terminó en la de 4 MiB
+(índice 358 módulo 3 igual a 1). Ambas regiones se solapan con BGR24.
+La pausa de las escrituras BGR24 no garantiza que el adaptador haya
+dejado de leer ese cuadro. Es una causa posible de los artefactos.
+
+#### 0.2.21 · Regiones independientes para el flujo Vulkan
+
+| Contenido | Primer byte | Fin exclusivo |
+| --- | ---: | ---: |
+| BGR24 con cabecera | 48 | 6 220 896 |
+| NV12 A con cabecera | 6 291 456 | 9 401 904 |
+| NV12 B con cabecera | 9 437 184 | 12 547 632 |
+| NV12 C con cabecera | 12 582 912 | 15 693 360 |
+
+Las tres bases están en 6, 9 y 12 MiB. Cada espacio deja 35 280 bytes
+libres tras el paquete. La prueba de memoria simula los envíos por fragmentos
+y la vuelta a BGR24 en ambas direcciones. La prueba independiente de patrones
+0.2.17.1 conserva sus direcciones originales. En la prueba física de la
+0.2.21 con el USB32HDES y el LG, el usuario confirmó que no vio artefactos
+al entrar en NV12 ni al regresar a BGR24. El resultado es compatible con
+la hipótesis del solapamiento. Tras la prueba se verificó que el dispositivo
+estaba asociado a `trigger6` y su contador de errores USB marcaba cero.
+La 0.2.21 queda como referencia visual para futuras mediciones.
+
+#### Medición 0.2.21 a 1080p · Vega 8, RADV y USB a 5 Gb/s
+
+| Modo | CPU global | Potencia del paquete | Envíos/s | MB/s USB | J del paquete por envío |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BGR24 | 50,0 % | 9,98 W | 35,7 | 222,0 | 0,280 |
+| NV12 con límite de 30 | 29,6 % | 9,75 W | 29,9 | 93,1 | 0,326 |
+
+En las dos ventanas de 10,1 s se registraron cero errores USB. Hubo 360
+respuestas de 360 envíos y una restauración en toda la fase NV12. Las 720
+actualizaciones DRM llegaron por DMA-BUF. El acceso y la copia promediaron
+0,61 ms por actualización. La espera del bloqueo fue 0,07 ms por envío.
+El tiempo medio del proceso auxiliar fue 1,79 ms para obtener el cuadro,
+4,13 ms para Vulkan y comunicación y 9,98 ms para escribir y recibir la
+respuesta. Los 9,16 ms de preparación USB y respuesta del kernel ya están
+incluidos en la escritura. La suma de las tres fases da 15,90 ms. El margen
+medio teórico a 60 Hz es 0,77 ms antes de considerar variabilidad y pausas.
+
+La prueba opcional `./vulkan.sh --live60` conserva el módulo 0.2.21 y
+compara NV12 a 30 y 60 envíos/s, en ese orden. Cada sesión dura hasta 12 s
+y mide potencia durante 10 s tras la primera respuesta. Se restaura BGR24
+entre sesiones. El percentil 95 y la mediana describen intervalos entre
+escrituras completadas con respuesta. El umbral de 25 ms sirve para la fase
+de 60, pues en la de 30 el intervalo esperado ya es 33,33 ms. El límite
+no fuerza actualizaciones si el escritorio permanece estático. Para evaluar
+eficiencia conviene repetir la misma escena y comparar potencia y julios por
+envío. Las respuestas USB no demuestran que el monitor presente cuadros
+distintos ni miden el consumo eléctrico del adaptador.
+
+#### 0.2.21 · Comparación NV12 a 30 y 60 en HDMI-A-28
+
+| Límite | Envíos/s | CPU global | W del paquete | MB/s USB | J del paquete por envío | Mediana ACK | p95 ACK |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30 | 29,9 | 36,8 % | 10,95 | 92,9 | 0,366 | 34,00 ms | 36,67 ms |
+| 60 | 58,5 | 41,1 % | 11,94 | 182,0 | 0,204 | 17,14 ms | 20,03 ms |
+
+Las ventanas de energía duraron 10 s. El cambio de límite sumó 0,99 W
+al promedio del paquete y redujo el cociente W/(envíos/s) un 44,3 %.
+Las sesiones completas tuvieron 359/359 y 701/701 respuestas, una
+restauración cada una y cero errores USB en las ventanas. Ninguno de los
+700 intervalos del segundo ensayo superó 25 ms. El usuario vio el vídeo
+correctamente. Al volver a NixOS se seleccionó HDMI-A-29. Los resultados
+son de esta máquina y no garantizan 60 presentaciones distintas por segundo.
+
+#### 0.2.22 · Supresión de actualizaciones repetidas
+
+La prueba `--adaptive` mantiene abierta una sesión NV12 durante 42 s.
+Cada trabajador copia desde la vista DRM a memoria temporal y compara
+los bytes con la última copia. Tras detectar una diferencia puede copiar
+directamente el resto de sus zonas. Si todos los trabajadores encuentran
+datos idénticos, la generación permanece intacta y el contador
+`skipped_frames` aumenta. Una imagen pendiente sigue disponible para
+el lector. El primer cuadro y los cambios de orden de canales fuerzan
+la actualización. Si falta memoria temporal, se conserva el envío.
+
+A 60, el temporizador conserva el calendario de envíos ante pequeños
+retrasos y lo reinicia al perder un periodo. Se conserva la espera de una
+respuesta por cuadro. Los intervalos de la sesión adaptativa incluyen la
+pausa voluntaria. Para comparar la regularidad con vídeo continuo se usa
+`--live60`. Los cambios de la barra de estado y de los controles pueden
+producir envíos legítimos durante la pausa. Los vatios incluyen el coste
+de reproducir vídeo y el resto de la actividad del paquete.
+
+#### 0.2.22 · Resultado adaptativo en HDMI-A-7
+
+| Ventana de 10 s | Envíos/s | CPU global | W del paquete | MB/s USB | Idénticas omitidas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Vídeo | 59,3 | 20,3 % | 10,37 | 184,5 | 3 |
+| Pausa | 1,1 | 2,3 % | 4,93 | 3,4 | 10 |
+| Reanudación | 58,6 | 17,7 % | 9,94 | 182,2 | 6 |
+
+Hubo 1 732 respuestas para 1 732 envíos, una restauración y cero errores
+USB en las ventanas. De 1 786 actualizaciones, todas llegaron a DRM como
+objetos importados. La copia promedió 0,74 ms y la preparación USB con
+respuesta 9,21 ms. La mediana entre respuestas fue 16,02 ms y el percentil
+95 fue 20,01 ms, incluida la pausa. Al terminar volvió a la 0.2.15 en
+HDMI-A-8. La diferencia de potencia incluye la pausa del reproductor.
+No permite atribuir el ahorro completo al controlador.
+
+#### 0.2.23 · Integración opcional de NixOS
+
+La opción Vulkan compila un único módulo con retorno a BGR24 y cursor
+configurable. Omite la interfaz de escritura de patrones. El nodo de
+servicio tiene modo 0600 y udev asigna su propiedad a trigger6-vk.
+La unidad está vinculada al dispositivo. El servicio verifica el conversor
+antes de abrir el nodo, espera a que exista una salida válida y no acumula
+muestras de rendimiento en sesiones largas. El cierre del descriptor y el
+temporizador del kernel permiten recuperar la caché BGR24.
+
+Se comprobaron la compilación para 6.18.70, la evaluación de la unidad y
+el intercambio de tres cuadros sintéticos con RADV en Vega 8. Se simuló
+también la ausencia de Vulkan. Falta comprobar el arranque con udev, la
+cuenta del servicio, la presentación física, la suspensión y la reconexión.

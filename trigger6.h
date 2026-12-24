@@ -12,7 +12,19 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_print.h>
 
-#ifdef TRIGGER6_RGB32
+#ifdef TRIGGER6_SERVICE
+#include <linux/miscdevice.h>
+#define DRIVER_NAME "trigger6"
+#define TRIGGER6_MAIN
+#ifndef TRIGGER6_SOFTWARE_CURSOR
+#define TRIGGER6_CURSOR
+#endif
+#elif defined(TRIGGER6_VK)
+#include <linux/miscdevice.h>
+#define DRIVER_NAME "trigger6_adaptive"
+#elif defined(TRIGGER6_NV12_TRIAL)
+#define DRIVER_NAME "trigger6_nvack"
+#elif defined(TRIGGER6_RGB32)
 #define DRIVER_NAME "trigger6_rgb32"
 #elif defined(TRIGGER6_CURSOR)
 #define DRIVER_NAME "trigger6_cursor"
@@ -31,7 +43,13 @@
 
 #define DRIVER_MAJOR 0
 #define DRIVER_MINOR 2
-#ifdef TRIGGER6_RGB32
+#ifdef TRIGGER6_SERVICE
+#define DRIVER_PATCHLEVEL 23
+#elif defined(TRIGGER6_VK)
+#define DRIVER_PATCHLEVEL 22
+#elif defined(TRIGGER6_NV12_TRIAL)
+#define DRIVER_PATCHLEVEL 17
+#elif defined(TRIGGER6_RGB32)
 #define DRIVER_PATCHLEVEL 14
 #elif defined(TRIGGER6_CURSOR)
 #define DRIVER_PATCHLEVEL 13
@@ -136,6 +154,11 @@ struct trigger6_device {
 #endif
 #ifdef TRIGGER6_STREAM
 	struct miscdevice bridge;
+#ifdef TRIGGER6_VK
+	u8 *snapshot;
+	bool snapshot_valid, swap_rb;
+	atomic64_t snapshots, imports, snapshot_ns;
+#endif
 	struct delayed_work fallback;
 	wait_queue_head_t changed;
 	atomic_t opened;

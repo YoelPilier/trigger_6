@@ -128,12 +128,105 @@ static void check_merge(void)
 	assert(!changed.count);
 }
 
+#include "trigger6_nv12.h"
+
+static unsigned int read_word(const unsigned char *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (unsigned int)p[3] << 24;
+}
+
+static void check_nv12(void)
+{
+	unsigned char *packet = malloc(T6_NV_PACKET);
+	unsigned char *vram = calloc(1, T6_NV_BASE + 3 * T6_NV_SLOT);
+#ifdef TRIGGER6_VK
+	const unsigned int bases[] = {0x600000, 0x900000, 0xc00000, 0x600000};
+	const unsigned int bgr_end = TRIGGER6_PIXEL_ADDRESS + 3 * T6_NV_Y;
+#else
+	const unsigned int bases[] = {0, 0x400000, 0x800000, 0};
+#endif
+
+	assert(packet && vram && T6_NV_PACKET == 3110448 && T6_NV_STEPS == 4);
+	#ifdef TRIGGER6_VK
+	memset(vram, 0xa5, bgr_end);
+#endif
+	for (unsigned int n = 0; n < T6_NV_STEPS; n++) {
+		unsigned int base = bases[n], y = base + 48, uv = y + 2073600;
+		unsigned int expected[] = {3, 3110400, n+2, 6, 0x07800780,
+					   y, uv, y, 6, 0, 0, 0};
+		assert(t6_nv_address(n) == base);
+		assert(base + T6_NV_PACKET <= 16U * 1024 * 1024);
+#ifdef TRIGGER6_VK
+		assert(base >= bgr_end);
+#endif
+		t6_nv_pattern(packet, n);
+		for (unsigned int j = 0; j < 12; j++)
+			assert(read_word(packet + 4*j) == expected[j]);
+		for (unsigned int off = 0; off < T6_NV_PACKET;) {
+			unsigned int len = T6_NV_PACKET - off;
+			if (len > 102400)
+				len = 102400;
+			assert(off + len <= T6_NV_SLOT);
+			memcpy(vram + base + off, packet + off, len);
+			off += len;
+		}
+		assert(!memcmp(vram + base, packet, T6_NV_PACKET));
+		assert(vram[y] == (n == 1 || n == 2 ? 16 : 235));
+		assert(vram[uv] == 128 && vram[uv+1] == 128);
+		if (n == 0) {
+			assert(vram[y+1200] == 81);
+			assert(vram[uv+1200] == 90 && vram[uv+1201] == 240);
+		}
+		if (n == 3) {
+			assert(vram[y+540*1920+1200] == 235);
+			assert(vram[uv+270*1920+1200] == 128);
+			assert(vram[y+600*1920+1200] == 81);
+			assert(vram[bases[1]+48+540*1920+1200] == 171);
+			assert(vram[bases[2]+48] == 16);
+		}
+	}
+	#ifdef TRIGGER6_VK
+	/* Switching back after any of the three slots must preserve NV12. */
+	for (unsigned int i = 0; i < bgr_end; i++)
+		assert(vram[i] == 0xa5);
+	memset(vram, 0x5a, bgr_end);
+	for (unsigned int n = 1; n <= 3; n++) {
+		t6_nv_pattern(packet, n);
+		assert(!memcmp(vram + bases[n], packet, T6_NV_PACKET));
+	}
+#endif
+	free(packet);
+	free(vram);
+}
+
 int main(void)
 {
 	assert(TRIGGER6_PIXEL_ADDRESS + 1920 * 1080 * 3 < 8U * 1024 * 1024);
 	assert(TRIGGER6_NV12_Y == 0x900030);
 	assert(TRIGGER6_NV12_UV == 0xafa430);
 	assert(TRIGGER6_NV12_END <= 16U * 1024 * 1024);
+	check_nv12();
+	{
+		unsigned char src[128] = {0}, dst[128] = {0};
+
+		assert(!trigger6_snapshot_merge(dst, src, sizeof(src)));
+		src[127] = 1;
+		assert(trigger6_snapshot_merge(dst, src, sizeof(src)));
+		assert(!memcmp(dst, src, sizeof(src)));
+		assert(!trigger6_snapshot_merge(dst, src, sizeof(src)));
+		src[0] = 255;
+		assert(trigger6_snapshot_merge(dst, src, sizeof(src)));
+		assert(!memcmp(dst, src, sizeof(src)));
+	}
+	for (unsigned int x = 0; x < 1920; x++) {
+		struct trigger6_clip c = trigger6_snapshot_clip(
+			(struct trigger6_clip){x, 7, x + 1, 9}, 1920);
+
+		assert(c.left <= x && c.right > x && c.right <= 1920);
+		assert(!(c.left % 16) && !(c.right % 16));
+		assert(c.top == 7 && c.bottom == 9);
+	}
+	assert(trigger6_snapshot_clip((struct trigger6_clip){1365, 0, 1366, 1}, 1366).right == 1366);
 	check_merge();
 	/* Niri status bar, exact worker threshold, missing scratch, opt-out. */
 	assert(trigger6_can_compare(1920 * 43, 1, 1));

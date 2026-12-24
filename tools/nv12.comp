@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,std430) buffer Frame {
+    uint pixels[2073600];
+    uint swapRB;
+    uint nv12[777600];
+};
+
+ivec3 rgb(uint p) {
+    ivec3 c = ivec3((p>>16)&255u, (p>>8)&255u, p&255u);
+    return swapRB == 0 ? c : c.bgr;
+}
+uint y(ivec3 p) {
+    return uint(16 + (66*p.r + 129*p.g + 25*p.b + 128)/256);
+}
+// Limited-range BT.601. Average four pixels before rounding chroma.
+uint uv(ivec3 s) {
+    int u = (131584 - 38*s.r - 74*s.g + 112*s.b)/1024;
+    int v = (131584 + 112*s.r - 94*s.g - 18*s.b)/1024;
+    return uint(u | (v<<8));
+}
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= 480 || id.y >= 540) return;
+    ivec3 left = ivec3(0), right = ivec3(0);
+    for (uint row=0; row<2; ++row) {
+        uint i = (id.y*2 + row)*480 + id.x;
+        ivec3 p = rgb(pixels[4*i]), q = rgb(pixels[4*i+1]);
+        ivec3 r = rgb(pixels[4*i+2]), s = rgb(pixels[4*i+3]);
+        nv12[i] = y(p) | (y(q)<<8) | (y(r)<<16) | (y(s)<<24);
+        left += p+q;
+        right += r+s;
+    }
+    nv12[518400 + id.y*480 + id.x] = uv(left) | (uv(right)<<16);
+}

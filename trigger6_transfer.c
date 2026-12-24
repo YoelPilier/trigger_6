@@ -8,6 +8,10 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#ifdef TRIGGER6_VK
+#include <drm/drm_gem.h>
+#include <drm/drm_cache.h>
+#endif
 
 #include "trigger6.h"
 #include "trigger6_layout.h"
@@ -51,6 +55,9 @@ struct trigger6_worker {
 	struct drm_format_conv_state format;
 	u8 *scratch;
 	bool compare;
+#ifdef TRIGGER6_VK
+	bool different;
+#endif
 };
 
 static void trigger6_convert(struct work_struct *work);
@@ -95,9 +102,10 @@ void trigger6_free_frame(struct trigger6_device *dev)
 		usb_free_urb(dev->chunks[i].payload);
 	}
 	if (dev->workers) {
-		for (i = 0; i < TRIGGER6_MAX_WORKERS; i++)
+		for (i = 0; i < TRIGGER6_MAX_WORKERS; i++) {
 			drm_format_conv_state_release(&dev->workers[i].format);
-		kvfree(dev->workers[0].scratch);
+			kvfree(dev->workers[i].scratch);
+		}
 		kfree(dev->workers);
 		dev->workers = NULL;
 	}
@@ -173,8 +181,13 @@ static int trigger6_prepare(struct trigger6_device *dev, unsigned int width,
 			goto fail;
 	}
 
-	/* Optional scratch for single-threaded small damage only. */
+#ifdef TRIGGER6_VK
+	/* A 32-bit snapshot strip covers the same rows as a 24-bit USB strip. */
+	for (i = 0; i < TRIGGER6_MAX_WORKERS; i++)
+		dev->workers[i].scratch = kvmalloc(2 * TRIGGER6_MAX_TRANSFER_LENGTH, GFP_KERNEL);
+#else
 	dev->workers[0].scratch = kvmalloc(TRIGGER6_MAX_TRANSFER_LENGTH, GFP_KERNEL);
+#endif
 
 	for (i = 0; i < count; i++) {
 		struct trigger6_chunk *chunk = &dev->chunks[i];
@@ -280,6 +293,42 @@ static void trigger6_plan_damage(struct trigger6_device *dev,
 	}
 }
 
+#ifdef TRIGGER6_VK
+static void t6_copy_clip(struct trigger6_worker *worker, struct drm_shadow_plane_state *shadow,
+			 struct trigger6_clip clip)
+{
+	struct drm_framebuffer *fb = shadow->base.fb;
+	struct trigger6_device *dev = worker->dev;
+	unsigned int src_pitch = fb->pitches[0], dst_pitch = fb->width * 4;
+	unsigned int y, len;
+
+	clip = trigger6_snapshot_clip(clip, fb->width);
+	len = (clip.right - clip.left) * 4;
+	for (y = clip.top; y < clip.bottom; y++) {
+		struct iosys_map src = IOSYS_MAP_INIT_OFFSET(&shadow->data[0],
+						(size_t)y * src_pitch + clip.left * 4);
+		u8 *cached = dev->snapshot + y * dst_pitch + clip.left * 4;
+		bool contiguous = len == dst_pitch && src_pitch == dst_pitch;
+		unsigned int bytes = contiguous ? len * (clip.bottom - y) : len;
+		struct iosys_map dst;
+
+		/* After the first difference this worker can copy directly. */
+		if (!worker->different && worker->scratch &&
+		    bytes <= 2 * TRIGGER6_MAX_TRANSFER_LENGTH) {
+			iosys_map_set_vaddr(&dst, worker->scratch);
+			drm_memcpy_from_wc(&dst, &src, bytes);
+			worker->different = trigger6_snapshot_merge(cached, worker->scratch, bytes);
+		} else {
+			iosys_map_set_vaddr(&dst, cached);
+			drm_memcpy_from_wc(&dst, &src, bytes);
+			worker->different = true;
+		}
+		if (contiguous)
+			break;
+	}
+}
+#endif
+
 /* A worker owns an entire strip, including any overlapping damage clips.
  * The dma-buf stays mapped until all workers have returned.
  */
@@ -308,6 +357,12 @@ static void trigger6_convert(struct work_struct *work)
 			u8 *cached = chunk->payload->transfer_buffer;
 			struct iosys_map dst;
 
+#ifdef TRIGGER6_VK
+			if (dev->streaming) {
+				t6_copy_clip(worker, shadow, *box);
+				continue;
+			}
+#endif
 			cached += trigger6_raw_offset(chunk->strip.y1, pitch, cpp, clip.x1, clip.y1);
 			iosys_map_set_vaddr(&dst, worker->compare ? worker->scratch : cached);
 #ifdef TRIGGER6_RGB32
@@ -415,11 +470,14 @@ static int trigger6_send_cached(struct trigger6_device *dev, bool use_rows,
 
 #ifdef TRIGGER6_JPEG_TRIAL
 #include <linux/delay.h>
+#ifndef TRIGGER6_SERVICE
 #include "trigger6_bars.h"
 
 static_assert(sizeof(trigger6_bars) <= TRIGGER6_MAX_TRANSFER_LENGTH);
 static_assert(TRIGGER6_JPEG_ADDRESS >= TRIGGER6_PIXEL_ADDRESS + 1920 * 1080 * 3);
 static_assert(TRIGGER6_JPEG_ADDRESS + sizeof(trigger6_bars) <= 16 * 1024 * 1024);
+
+#endif
 
 static int trigger6_drain_trial(struct trigger6_device *dev, int ret)
 {
@@ -449,7 +507,7 @@ static bool trigger6_known_device(struct trigger6_device *dev)
 		trigger6_read_connector_status(dev, 1) == 0;
 }
 
-#if defined(TRIGGER6_STEPS) || defined(TRIGGER6_STREAM)
+#if (defined(TRIGGER6_STEPS) && !defined(TRIGGER6_NV12_TRIAL)) || (defined(TRIGGER6_STREAM) && !defined(TRIGGER6_VK))
 static int trigger6_step_reply(struct usb_device *usb, unsigned int sequence)
 {
 	unsigned long until = jiffies + msecs_to_jiffies(350);
@@ -474,14 +532,15 @@ static int trigger6_step_reply(struct usb_device *usb, unsigned int sequence)
 
 #endif
 
-#ifdef TRIGGER6_STREAM
-#include "trigger6_stream.h"
-#endif
-
 #ifdef TRIGGER6_STEPS
 #include "trigger6_steps.h"
 #endif
 
+#ifdef TRIGGER6_STREAM
+#include "trigger6_stream.h"
+#endif
+
+#ifndef TRIGGER6_SERVICE
 /* Fixed patterns only. */
 int trigger6_jpeg_trial(struct trigger6_device *dev)
 {
@@ -551,6 +610,36 @@ out:
 	return ret;
 }
 #endif
+#endif
+
+#ifdef TRIGGER6_VK
+/* Copy damage while the atomic shadow mapping is still owned by DRM.
+ * The first snapshot and channel order changes always replace all pixels.
+ */
+static bool t6_snapshot(struct trigger6_device *dev, struct drm_shadow_plane_state *shadow)
+{
+	struct drm_framebuffer *fb = shadow->base.fb;
+	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
+	bool swap = fb->format->format == DRM_FORMAT_ABGR8888 ||
+		    fb->format->format == DRM_FORMAT_XBGR8888;
+
+	bool different = !dev->valid || !dev->snapshot_valid || dev->swap_rb != swap;
+	unsigned int i;
+
+	for (i = 0; i < TRIGGER6_MAX_WORKERS; i++)
+		dev->workers[i].different = different;
+	trigger6_convert_frame(dev, shadow, false);
+	/* All work items have completed, including workers that took no strips. */
+	for (i = 0; i < TRIGGER6_MAX_WORKERS; i++)
+		different |= dev->workers[i].different;
+	dev->snapshot_valid = true;
+	dev->swap_rb = swap;
+	atomic64_inc(&dev->snapshots);
+	if (obj && obj->import_attach)
+		atomic64_inc(&dev->imports);
+	return different;
+}
+#endif
 
 int trigger6_update_frame(struct trigger6_device *dev,
 			  struct drm_plane_state *state,
@@ -583,7 +672,41 @@ int trigger6_update_frame(struct trigger6_device *dev,
 	}
 	if (atomic_xchg(&dev->transfer_error, 0))
 		dev->valid = false;
+#ifdef TRIGGER6_VK
+	if (dev->streaming && (!dev->snapshot_valid ||
+	    dev->swap_rb != (fb->format->format == DRM_FORMAT_ABGR8888 ||
+			     fb->format->format == DRM_FORMAT_XBGR8888)))
+		dev->valid = false;
+#endif
 	trigger6_plan_damage(dev, state, old_state);
+#ifdef TRIGGER6_VK
+	if (dev->streaming) {
+		bool different;
+
+		stamp = ktime_get_ns();
+		ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
+		if (ret) {
+			dev->snapshot_valid = false;
+			dev->valid = false;
+			return ret;
+		}
+		different = t6_snapshot(dev, shadow);
+		drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+		atomic64_add(ktime_get_ns() - stamp, &dev->snapshot_ns);
+		#ifdef TRIGGER6_SERVICE
+		if (!READ_ONCE(skip_unchanged))
+			different = true;
+#endif
+		if (!different) {
+			atomic64_inc(&dev->skipped);
+			return 0;
+		}
+		dev->valid = true;
+		dev->generation++;
+		wake_up_all(&dev->changed);
+		return 0;
+	}
+#endif
 	allow_rows = cpp == 3 && dev->valid && READ_ONCE(partial);
 #ifdef TRIGGER6_STREAM
 	if (dev->streaming)

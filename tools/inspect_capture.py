@@ -162,6 +162,8 @@ def timeline(data, decoder=None):
     """Group video by enabled outputs, never infer routing from fragment flags."""
     restarts = Counter()
     submitted, replies = set(), set()
+    raw_nv12 = []
+    armed, in_submits, starts = {}, {}, {}
     counts = Counter()
     sizes = Counter()
     reproduced = Counter()
@@ -188,8 +190,17 @@ def timeline(data, decoder=None):
                 else:
                     active[key].discard(output)
             continue
-        if key in matched and p[8:11] == b"C\x01\x83" and len(p) == 128 and p[64] == 4:
-            replies.add((key, struct.unpack_from("<I", p, 76)[0]))
+        seconds, usec = struct.unpack_from("<qI", p, 16)
+        stamp = seconds * 1000000 + usec
+        if key in matched and p[8:11] == b"S\x01\x83":
+            in_submits[key, p[:8]] = stamp
+        if key in matched and p[8:11] == b"C\x01\x83":
+            submitted_at = in_submits.pop((key, p[:8]), None)
+            if len(p) == 128 and p[64] == 4:
+                event = key, struct.unpack_from("<I", p, 76)[0]
+                replies.add(event)
+                if submitted_at is not None:
+                    armed[event] = submitted_at
         if key not in matched or p[8:11] != b"S\x03\x02":
             continue
         payload = p[64:]
@@ -203,6 +214,7 @@ def timeline(data, decoder=None):
             continue
         if not offset:
             require(key not in pending, "Overlapping video sessions")
+            starts[key] = stamp
             pending[key] = addr, total, tuple(sorted(active[key])), bytearray()
         require(key in pending, "Missing initial fragment")
         dest, size, outputs, buf = pending[key]
@@ -215,6 +227,18 @@ def timeline(data, decoder=None):
         require(len(buf) >= 48, "Short video header")
         cmd, _, seq, _, dims, *fields = struct.unpack_from("<12I", buf)
         fmt = fields[4 if cmd == 7 else 3]
+        if fmt == 6 and cmd in (3, 4):
+            pitch = dims & 0xffff
+            y, uv = fields[:2]
+            require(pitch and dims >> 16 == pitch and uv > y and
+                    (uv-y) % pitch == 0, "Invalid NV12 plane layout")
+            height = (uv-y) // pitch
+            require(height % 2 == 0 and y == dest + 48 and
+                    len(buf) == 48 + pitch * height * 3 // 2, "Bad NV12 size")
+            expected = struct.pack("<12I", cmd, len(buf)-48, seq, 6, dims,
+                                   y, uv, y, 6, 0, 0, 0)
+            require(buf[:48] == expected, "Unexpected NV12 header")
+            raw_nv12.append((key, seq, dest, pitch, height, starts[key]))
         if fmt == 13:
             require(cmd in (3, 4, 7) and buf[48:50] == b"\xff\xd8", "Invalid JPEG")
             end = buf.rfind(b"\xff\xd9") + 2
@@ -244,6 +268,10 @@ def timeline(data, decoder=None):
         sizes[group] += total
     require(counts and not sessions and not pending, "No video or incomplete transfer")
     print(f"DRI={dict(restarts)} JPEG_interrupts={len(submitted & replies)}/{len(submitted)}")
+    for key, seq, dest, pitch, height, start in raw_nv12:
+        lead = start - armed[key, seq] if (key, seq) in armed else None
+        print(f"NV12 seq={seq} base={dest:#x} pitch={pitch} height={height} "
+              f"reply={int((key, seq) in replies)} IN_lead_us={lead}")
     for (device, label, cmd, fmt), count in sorted(counts.items()):
         size = sizes[device, label, cmd, fmt]
         same = reproduced[device, label, cmd, fmt]

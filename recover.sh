@@ -3,6 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 target=trigger6_parallel
+fallback=trigger6_parallel
+if [[ ${1:-} == --nv12 || ${1:-} == --vk || ${1:-} == --system ]]; then
+    fallback=trigger6
+    target=trigger6
+    [[ ${1:-} != --nv12 ]] || target=trigger6_nvack
+    [[ ${1:-} != --vk ]] || target=trigger6_adaptive
+    [[ -d /sys/module/$target && -d /sys/module/$fallback ]] || exit 1
+fi
 if [[ ${1:-} == --jpeg ]]; then
     target=trigger6_jpeg
     [[ -d /sys/module/trigger6_jpeg ]] || exit 1
@@ -24,7 +32,7 @@ if [[ ${1:-} == --plane30 ]]; then
     [[ -d /sys/module/trigger6_plane30 ]] || exit 1
 fi
 if (( $# > 1 )) || [[ $# == 1 && $target == trigger6_parallel ]]; then
-    echo "Uso: ./recover.sh [--jpeg|--steps|--cursor|--rgb32|--plane30]" >&2
+    echo "Uso: ./recover.sh [--jpeg|--steps|--cursor|--rgb32|--nv12|--vk|--system|--plane30]" >&2
     exit 2
 fi
 drivers=/sys/bus/usb/drivers
@@ -46,7 +54,9 @@ if [[ ${#interfaces[@]} == 1 && -r ${interfaces[0]}/transfer_stats ]]; then
         monitors=("${interfaces[0]}"/drm/card*/card*-HDMI-A-*)
         if (( ${#monitors[@]} == 1 )); then
             name=${monitors[0]##*/}
-            niri msg output "${name#*-}" off
+            if [[ $(<"${monitors[0]}/enabled") == enabled ]]; then
+                niri msg output "${name#*-}" off
+            fi
         fi
         prev=${interfaces[0]%:*}
         oldnum=$(<"$prev/devnum")
@@ -73,8 +83,8 @@ if (( ${#interfaces[@]} == 0 )); then
 fi
 sleep 4
 find_adapter
-if [[ ${#interfaces[@]} != 1 || ! -d $drivers/trigger6_parallel ]]; then
-    echo "Se necesita un solo 0711:5601 conectado y trigger6_parallel cargado."
+if [[ ${#interfaces[@]} != 1 || ! -d $drivers/$fallback ]]; then
+    echo "Se necesita un solo 0711:5601 conectado y $fallback cargado."
     exit 1
 fi
 iface=${interfaces[0]##*/}
@@ -83,7 +93,7 @@ sudo -v
 if [[ -L $path/driver && $(basename "$(readlink "$path/driver")") != "$target" ]]; then
     old=$(basename "$(readlink "$path/driver")")
     case "$old" in
-        trigger6|trigger6_rgb32|trigger6_cursor|trigger6_plane30|trigger6_ack30|trigger6_steps|trigger6_stream|trigger6_parallel|trigger6_jpeg|trigger6_test|trigger6_wc|trigger6_prime|trigger6_rows|trigger6_clips) ;;
+        trigger6|trigger6_nv12|trigger6_nvack|trigger6_vk|trigger6_rawvk|trigger6_wcvk|trigger6_slots|trigger6_adaptive|trigger6_rgb32|trigger6_cursor|trigger6_plane30|trigger6_ack30|trigger6_steps|trigger6_stream|trigger6_parallel|trigger6_jpeg|trigger6_test|trigger6_wc|trigger6_prime|trigger6_rows|trigger6_clips) ;;
         *) exit 1 ;;
     esac
     monitors=("$path"/drm/card*/card*-HDMI-A-*)
