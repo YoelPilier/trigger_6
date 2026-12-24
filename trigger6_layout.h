@@ -103,6 +103,16 @@ static inline int trigger6_small_update(unsigned int writes, unsigned int rows,
 	       rows && rows <= height / 8;
 }
 
+/* Only worker zero owns a scratch strip. Larger updates go straight into
+ * the payload buffers without a second pass over video-sized regions.
+ */
+#define TRIGGER6_SINGLE_WORKER_LIMIT (128U * 1024)
+
+static inline int trigger6_can_compare(unsigned int pixels, int enabled, int scratch)
+{
+	return enabled && scratch && pixels < TRIGGER6_SINGLE_WORKER_LIMIT;
+}
+
 /* Compare only converted bytes. The other columns remain in the USB cache.
  * Accumulate the tightest contiguous row range across overlapping clips.
  */
@@ -141,7 +151,7 @@ static inline void trigger6_merge_rows(unsigned char *cached, const unsigned cha
 static inline unsigned int trigger6_worker_count(unsigned int pixels,
 						 unsigned int limit, unsigned int cpus)
 {
-	unsigned int count = 1 + pixels / (128 * 1024);
+	unsigned int count = 1 + pixels / TRIGGER6_SINGLE_WORKER_LIMIT;
 
 	if (count > TRIGGER6_MAX_WORKERS)
 		count = TRIGGER6_MAX_WORKERS;

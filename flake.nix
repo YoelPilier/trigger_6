@@ -83,16 +83,32 @@
               { hardware.trigger6.enable = true; system.stateVersion = "26.05"; }
             ];
           };
+          softwareHost = host.extendModules {
+            modules = [{
+              hardware.trigger6 = {
+                hardwareCursor = false;
+                skipUnchanged = false;
+                workers = 2;
+              };
+            }];
+          };
+          moduleFor = machine: nixpkgs.lib.findFirst (pkg: (pkg.pname or "") == "trigger6")
+            (throw "Missing trigger6 kernel module") machine.config.boot.extraModulePackages;
         in {
           inherit (self.packages.${system}) stream stream-module steps-module cursor-module rgb32-module;
           jpeg-module = self.packages.${system}.jpeg-module;
           jpeg-test = self.packages.${system}.jpeg-test;
           trigger6 = self.packages.${system}.default;
           nixos =
-            assert nixpkgs.lib.hasInfix "options trigger6 workers=4 partial=0"
+            assert nixpkgs.lib.hasInfix "options trigger6 workers=4 partial=0 skip_unchanged=1"
               host.config.boot.extraModprobeConfig;
-            nixpkgs.lib.findFirst (pkg: (pkg.pname or "") == "trigger6")
-              (throw "Missing trigger6 kernel module") host.config.boot.extraModulePackages;
+            assert (moduleFor host).drvPath == self.packages.${system}.default.drvPath;
+            moduleFor host;
+          nixos-software-cursor =
+            assert nixpkgs.lib.hasInfix "options trigger6 workers=2 partial=0 skip_unchanged=0"
+              softwareHost.config.boot.extraModprobeConfig;
+            assert (moduleFor host).drvPath != (moduleFor softwareHost).drvPath;
+            moduleFor softwareHost;
           stream-measure = pkgs.runCommand "trigger6-stream-measure-test" { } ''
             cp ${./tools/stream_measure.py} stream_measure.py
             PYTHONPATH=. ${pkgs.python3}/bin/python3 ${./tests/test_stream_measure.py}

@@ -407,3 +407,24 @@ El cociente entre potencia del procesador y envíos por segundo fue de
 del vídeo, el compositor y el resto de la carga del procesador. La pequeña
 diferencia de potencia en una sola ejecución con distinta tasa de envío
 no permite concluir que RGB32 ahorre energía. Se conserva BGR24.
+
+### 0.2.15 · Módulo principal para NixOS
+
+El módulo `trigger6` combina BGR24 con la recarga del cursor probada en la
+0.2.14. La opción `hardware.trigger6.hardwareCursor` selecciona durante la
+compilación si se registra ese plano. Ambas variantes conservan el nombre
+`trigger6.ko` y el alias USB de la interfaz de pantalla.
+
+Antes, comparar píxeles requería habilitar las escrituras por filas. Ahora,
+con `skip_unchanged=1`, el controlador también compara los bytes BGR24 de
+las regiones indicadas por DRM en modo de cuadro completo. Solo lo hace
+con una copia válida y espacio auxiliar disponible, por debajo de 131072
+píxeles. Una diferencia de un solo byte basta para enviar el cuadro entero
+cuando `partial=0`. El primer cuadro, los cambios de modo y la recuperación
+de errores USB requieren volver a llenar la copia. La comparación tiene
+coste de CPU y no garantiza un ahorro en todas las cargas.
+
+`python3 tools/monitor.py --seconds 10` muestra las posiciones de cursor y
+las omisiones por intervalo. `skipped_frames` cuenta las actualizaciones
+descartadas tras comparar píxeles. Una actualización exclusiva del plano de
+cursor puede evitar la preparación del cuadro sin incrementar ese contador.

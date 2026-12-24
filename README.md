@@ -6,7 +6,12 @@
 
 ## Español
 
-**v0.2.7 es la primera versión de referencia funcional.** Este módulo experimental
+**La rama `main` instala la 0.2.15.** Incluye el cursor por hardware de la
+0.2.14 y omite actualizaciones pequeñas si los píxeles BGR24 son idénticos.
+Mantiene desactivados los envíos parciales, JPEG y RGB32. La primera
+versión de referencia funcional sigue disponible como `v0.2.7`.
+
+Este módulo experimental
 DRM/KMS ofrece una salida HDMI para el adaptador USB identificado como
 `0711:5601`. En la prueba local el vídeo en ventana se vio fluido y al cerrar
 ventanas dejaron de quedar rastros. Conserva otra pantalla para recuperar la
@@ -30,7 +35,12 @@ en la captura sigue desactivada. [Notas sobre el protocolo](docs/protocolo.md).
 
 ## English
 
-**v0.2.7 is the first working baseline.** This experimental DRM/KMS kernel
+**The `main` branch installs 0.2.15.** It includes the 0.2.14 hardware
+cursor and skips small updates when BGR24 pixels are identical. Partial
+writes, JPEG and RGB32 remain off. The first working baseline is available
+as `v0.2.7`.
+
+This experimental DRM/KMS kernel
 module provides one HDMI output for USB ID `0711:5601`. On the test machine,
 windowed video looked smooth and closing windows left no visible trails.
 Keep an independent display available in case the USB output freezes.
@@ -61,7 +71,7 @@ Include `trigger6` in the arguments to `outputs`.
 
 ```nix
 inputs.trigger6 = {
-  url = "github:YoelPilier/trigger_6/v0.2.7";
+  url = "github:YoelPilier/trigger_6/main";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -79,6 +89,8 @@ trigger6.nixosModules.default
     enable = true;
     workers = 4;
     partial = false;
+    hardwareCursor = true;
+    skipUnchanged = true;
   };
 }
 ```
@@ -100,6 +112,20 @@ nix flake lock
 nixos-rebuild build --flake .#myhost
 sudo nixos-rebuild boot --flake .#myhost
 ```
+
+Si ya tienes `trigger6` en el archivo de bloqueo, usa `nix flake update trigger6`
+en la configuración del sistema para actualizar solo esa entrada antes de
+reconstruir. Seguir `main` conserva la revisión fijada en `flake.lock` hasta
+que la actualices. Si el puntero falla, prueba `hardwareCursor = false;`.
+Para desactivar la comparación de cuadros con `partial = false;`, usa
+`skipUnchanged = false;`. Si vuelves a `v0.2.7`, quita ambas opciones nuevas.
+
+If `trigger6` is already locked, run `nix flake update trigger6` from the
+system configuration to update only that input before rebuilding. Tracking
+`main` keeps the revision pinned in `flake.lock` until you update it.
+Try `hardwareCursor = false;` for pointer issues. With `partial = false;`,
+set `skipUnchanged = false;` to disable frame comparison. Remove both new
+options if reverting to `v0.2.7`.
 
 ### Prueba temporal / Temporary test
 

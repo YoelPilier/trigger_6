@@ -83,7 +83,7 @@ static int t6_overlay(struct trigger6_device *dev, struct drm_plane_state *s)
 				      (size_t)(y + i) * fb->pitches[0] + 4 * x, 4 * w);
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 
-#ifdef TRIGGER6_RGB32
+#if defined(TRIGGER6_RGB32) || defined(TRIGGER6_MAIN)
 	/* A hidden slot may have stale pixels on re-entry. Keep it hidden
 	 * until all fragments have been accepted, including on shape changes.
 	 */
@@ -91,7 +91,7 @@ static int t6_overlay(struct trigger6_device *dev, struct drm_plane_state *s)
 		cur->valid = false;
 #endif
 	if (!cur->valid || memcmp(cur->cached, cur->image, T6_CURSOR_BYTES)) {
-#ifdef TRIGGER6_RGB32
+#if defined(TRIGGER6_RGB32) || defined(TRIGGER6_MAIN)
 		ret = t6_hide(dev);
 		if (ret)
 			return ret;

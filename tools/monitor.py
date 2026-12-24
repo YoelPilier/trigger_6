@@ -26,6 +26,9 @@ def monitor(device, seconds, mode, stop_on_error=False):
     stats = next(device.glob("*/transfer_stats"), None)
     timing = next(device.glob("*/update_stats"), None)
     skipped = next(device.glob("*/skipped_frames"), None)
+    cursor = next(device.glob("*/cursor_stats"), None)
+    if cursor:
+        old_cursor = list(map(int, read(cursor).split()))
     if skipped:
         previous_skipped = int(read(skipped))
     if timing:
@@ -66,6 +69,13 @@ def monitor(device, seconds, mode, stop_on_error=False):
             current_skipped = int(read(skipped))
             line += f" | {current_skipped - previous_skipped} repetidos omitidos"
             previous_skipped = current_skipped
+        if cursor:
+            sample = list(map(int, read(cursor).split()))
+            uploads, moves, hides, failures = [b-a for a, b in zip(old_cursor, sample)]
+            old_cursor = sample
+            if uploads or moves or hides or failures:
+                line += (f" | cursor {moves} posiciones, {uploads} cargas, "
+                         f"{hides} ocultaciones, {failures} errores")
         if timing:
             sample = list(map(int, read(timing).split()))
             n, pixels, wait, convert, update = [b - a for a, b in zip(old_timing, sample)]

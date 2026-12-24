@@ -135,6 +135,13 @@ int main(void)
 	assert(TRIGGER6_NV12_UV == 0xafa430);
 	assert(TRIGGER6_NV12_END <= 16U * 1024 * 1024);
 	check_merge();
+	/* Niri status bar, exact worker threshold, missing scratch, opt-out. */
+	assert(trigger6_can_compare(1920 * 43, 1, 1));
+	assert(trigger6_can_compare(131071, 1, 1));
+	assert(!trigger6_can_compare(131072, 1, 1));
+	assert(!trigger6_can_compare(1920 * 1080, 1, 1));
+	assert(!trigger6_can_compare(32 * 32, 1, 0));
+	assert(!trigger6_can_compare(32 * 32, 0, 1));
 	assert(trigger6_worker_count(32 * 32, 4, 8) == 1);
 	assert(trigger6_worker_count(1920 * 1080, 4, 8) == 4);
 	assert(trigger6_worker_count(1920 * 1080, 1, 8) == 1);

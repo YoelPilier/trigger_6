@@ -25,6 +25,7 @@
 #define DRIVER_NAME "trigger6_jpeg"
 #else
 #define DRIVER_NAME "trigger6"
+#define TRIGGER6_MAIN
 #endif
 #define DRIVER_DESC "Magic Control Technology Trigger 6"
 
@@ -38,8 +39,13 @@
 #define DRIVER_PATCHLEVEL 10
 #elif defined(TRIGGER6_STREAM)
 #define DRIVER_PATCHLEVEL 12
-#else
+#elif defined(TRIGGER6_JPEG_TRIAL)
 #define DRIVER_PATCHLEVEL 8
+#else
+#define DRIVER_PATCHLEVEL 15
+#ifndef TRIGGER6_SOFTWARE_CURSOR
+#define TRIGGER6_CURSOR
+#endif
 #endif
 
 

@@ -1,11 +1,11 @@
-{ lib, kernel, jpegFixture ? null, stream ? false, steps ? false, cursor ? false, rgb32 ? false }:
+{ lib, kernel, jpegFixture ? null, stream ? false, steps ? false, cursor ? false, rgb32 ? false, hardwareCursor ? true }:
 let
   trial = jpegFixture != null;
   name = if rgb32 then "trigger6_rgb32" else if cursor then "trigger6_cursor" else if steps then "trigger6_steps" else if stream then "trigger6_plane30" else if trial then "trigger6_jpeg" else "trigger6";
 in
 kernel.stdenv.mkDerivation {
   pname = name;
-  version = if rgb32 then "0.2.14" else if cursor then "0.2.13" else if steps then "0.2.10" else if stream then "0.2.12" else "0.2.8";
+  version = if rgb32 then "0.2.14" else if cursor then "0.2.13" else if steps then "0.2.10" else if stream then "0.2.12" else if trial then "0.2.8" else "0.2.15";
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -13,7 +13,9 @@ kernel.stdenv.mkDerivation {
       ./trigger6_drv.c ./trigger6_transfer.c ./trigger6_stream.h ./trigger6_cursor.h ./trigger6_steps.h
     ];
   };
-  postPatch = lib.optionalString (cursor || rgb32) ''
+  postPatch = lib.optionalString (!hardwareCursor) ''
+    echo 'ccflags-y += -DTRIGGER6_SOFTWARE_CURSOR' >> Makefile
+  '' + lib.optionalString (cursor || rgb32) ''
     substituteInPlace Makefile --replace-fail 'trigger6-y' '${name}-y' \
       --replace-fail 'obj-m := trigger6.o' 'obj-m := ${name}.o'
     echo 'ccflags-y += -DTRIGGER6_CURSOR${lib.optionalString rgb32 " -DTRIGGER6_RGB32"}' >> Makefile

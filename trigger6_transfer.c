@@ -30,6 +30,12 @@ static inline unsigned int trigger6_cpp(struct trigger6_device *dev)
 #endif
 }
 
+#ifdef TRIGGER6_MAIN
+static bool skip_unchanged = true;
+module_param(skip_unchanged, bool, 0644);
+MODULE_PARM_DESC(skip_unchanged, "Suppress identical small BGR24 updates even in full-frame mode");
+#endif
+
 static bool partial;
 module_param(partial, bool, 0644);
 MODULE_PARM_DESC(partial, "Use BGR24 row writes for small updates on primary output");
@@ -347,7 +353,8 @@ static unsigned int trigger6_convert_frame(struct trigger6_device *dev,
 		}
 	}
 	count = trigger6_worker_count(pixels, READ_ONCE(workers), num_online_cpus());
-	dev->workers[0].compare = compare && pixels < 128 * 1024 && dev->workers[0].scratch;
+	dev->workers[0].compare = trigger6_can_compare(pixels, compare,
+						       !!dev->workers[0].scratch);
 	atomic_set(&dev->next_strip, 0);
 	for (i = 0; i < count; i++) {
 		dev->workers[i].shadow = shadow;
@@ -553,7 +560,7 @@ int trigger6_update_frame(struct trigger6_device *dev,
 	struct drm_framebuffer *fb = state->fb;
 	unsigned int i, bytes = 0, pixels = 0, cpp = 3;
 	u64 start = ktime_get_ns(), wait, convert = 0, stamp;
-	bool use_rows = false, allow_rows;
+	bool use_rows = false, allow_rows, compare;
 	int ret;
 
 	/* Only reuse the strips after USB has returned ownership of all buffers. */
@@ -582,17 +589,21 @@ int trigger6_update_frame(struct trigger6_device *dev,
 	if (dev->streaming)
 		allow_rows = false;
 #endif
+	compare = allow_rows;
+#ifdef TRIGGER6_MAIN
+	compare |= dev->valid && READ_ONCE(skip_unchanged);
+#endif
 	dev->valid = false;
 
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
 	if (ret)
 		return ret;
 	stamp = ktime_get_ns();
-	pixels = trigger6_convert_frame(dev, shadow, allow_rows);
+	pixels = trigger6_convert_frame(dev, shadow, compare);
 	convert = ktime_get_ns() - stamp;
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 
-	if (allow_rows) {
+	if (allow_rows || dev->workers[0].compare) {
 		unsigned int writes = 0, rows = 0;
 
 		for (i = 0; i < dev->count; i++) {
@@ -608,7 +619,7 @@ int trigger6_update_frame(struct trigger6_device *dev,
 			atomic64_inc(&dev->skipped);
 			return 0;
 		}
-		use_rows = trigger6_small_update(writes, rows, dev->height);
+		use_rows = allow_rows && trigger6_small_update(writes, rows, dev->height);
 	}
 
 #ifdef TRIGGER6_JPEG_TRIAL
