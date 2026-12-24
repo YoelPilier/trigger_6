@@ -15,6 +15,21 @@
 static_assert(sizeof(struct trigger6_video_header) == TRIGGER6_HEADER_SIZE);
 static_assert(sizeof(struct trigger6_session) == 32);
 
+#ifdef TRIGGER6_RGB32
+static bool rgb32;
+module_param(rgb32, bool, 0644);
+MODULE_PARM_DESC(rgb32, "Test BGRX at 1920x1080, full frames only");
+#endif
+
+static inline unsigned int trigger6_cpp(struct trigger6_device *dev)
+{
+#ifdef TRIGGER6_RGB32
+	return dev->cpp;
+#else
+	return 3;
+#endif
+}
+
 static bool partial;
 module_param(partial, bool, 0644);
 MODULE_PARM_DESC(partial, "Use BGR24 row writes for small updates on primary output");
@@ -28,6 +43,8 @@ struct trigger6_worker {
 	struct trigger6_device *dev;
 	struct drm_shadow_plane_state *shadow;
 	struct drm_format_conv_state format;
+	u8 *scratch;
+	bool compare;
 };
 
 static void trigger6_convert(struct work_struct *work);
@@ -58,6 +75,13 @@ void trigger6_free_frame(struct trigger6_device *dev)
 {
 	unsigned int i;
 
+#ifdef TRIGGER6_JPEG_TRIAL
+	dev->showing_bars = false;
+#ifdef TRIGGER6_STREAM
+	dev->streaming = false;
+	wake_up_all(&dev->changed);
+#endif
+#endif
 	usb_kill_anchored_urbs(&dev->pending);
 	for (i = 0; i < dev->count; i++) {
 		usb_free_urb(dev->chunks[i].session);
@@ -67,6 +91,7 @@ void trigger6_free_frame(struct trigger6_device *dev)
 	if (dev->workers) {
 		for (i = 0; i < TRIGGER6_MAX_WORKERS; i++)
 			drm_format_conv_state_release(&dev->workers[i].format);
+		kvfree(dev->workers[0].scratch);
 		kfree(dev->workers);
 		dev->workers = NULL;
 	}
@@ -110,10 +135,10 @@ static void trigger6_set_session(struct urb *urb, u32 address, u32 total,
 }
 
 static int trigger6_prepare(struct trigger6_device *dev, unsigned int width,
-			    unsigned int height)
+			    unsigned int height, unsigned int cpp)
 {
 	struct trigger6_video_header *hdr;
-	unsigned int pitch = width * 3;
+	unsigned int pitch = width * cpp;
 	unsigned int total = sizeof(*hdr) + height * pitch;
 	unsigned int rows = trigger6_rows(pitch);
 	unsigned int count = DIV_ROUND_UP(height, rows);
@@ -126,6 +151,9 @@ static int trigger6_prepare(struct trigger6_device *dev, unsigned int width,
 	dev->count = count;
 	dev->width = width;
 	dev->height = height;
+#ifdef TRIGGER6_RGB32
+	dev->cpp = cpp;
+#endif
 	dev->workers = kcalloc(TRIGGER6_MAX_WORKERS, sizeof(*dev->workers), GFP_KERNEL);
 	if (!dev->workers)
 		goto fail;
@@ -138,6 +166,9 @@ static int trigger6_prepare(struct trigger6_device *dev, unsigned int width,
 						   GFP_KERNEL))
 			goto fail;
 	}
+
+	/* Optional scratch for single-threaded small damage only. */
+	dev->workers[0].scratch = kvmalloc(TRIGGER6_MAX_TRANSFER_LENGTH, GFP_KERNEL);
 
 	for (i = 0; i < count; i++) {
 		struct trigger6_chunk *chunk = &dev->chunks[i];
@@ -162,6 +193,16 @@ static int trigger6_prepare(struct trigger6_device *dev, unsigned int width,
 	hdr->start_address = cpu_to_le32(TRIGGER6_PIXEL_ADDRESS);
 	hdr->end_address = cpu_to_le32(TRIGGER6_PIXEL_ADDRESS);
 	hdr->image_format = cpu_to_le32(TRIGGER6_BGR24_FORMAT);
+#ifdef TRIGGER6_RGB32
+	if (cpp == 4) {
+		/* Format 8 flip: payload excludes header, no chroma plane. */
+		hdr->data_length = cpu_to_le32(total - sizeof(*hdr));
+		hdr->sequence_counter = 0;
+		hdr->unk4 = cpu_to_le32(8);
+		hdr->end_address = 0;
+		hdr->image_format = cpu_to_le32(8);
+	}
+#endif
 
 	dev->flip_session = trigger6_alloc(dev, sizeof(struct trigger6_session));
 	dev->flip = trigger6_alloc(dev, sizeof(*hdr));
@@ -196,13 +237,13 @@ static int trigger6_send_pair(struct trigger6_device *dev,
 }
 
 /* Keep distant updates separate, e.g. a pointer and a playing video. */
-static bool trigger6_plan_damage(struct trigger6_device *dev,
+static void trigger6_plan_damage(struct trigger6_device *dev,
 					 const struct drm_plane_state *state,
 					 const struct drm_plane_state *old_state)
 {
 	struct drm_atomic_helper_damage_iter iter;
-	unsigned int rows = trigger6_rows(dev->width * 3);
-	unsigned int i, dirty = 0, writes = 0;
+	unsigned int rows = trigger6_rows(dev->width * trigger6_cpp(dev));
+	unsigned int i;
 	struct drm_rect rect, bounds = DRM_RECT_INIT(0, 0, dev->width, dev->height);
 
 	for (i = 0; i < dev->count; i++)
@@ -216,7 +257,7 @@ static bool trigger6_plan_damage(struct trigger6_device *dev,
 					  chunk->strip.y1, chunk->strip.y2,
 					  (struct trigger6_clip){0, 0, dev->width, dev->height});
 		}
-		return false;
+		return;
 	}
 
 	drm_atomic_helper_damage_iter_init(&iter, old_state, state);
@@ -231,15 +272,6 @@ static bool trigger6_plan_damage(struct trigger6_device *dev,
 					  chunk->strip.y1, chunk->strip.y2, clip);
 		}
 	}
-	for (i = 0; i < dev->count; i++) {
-		const struct trigger6_damage *damage = &dev->chunks[i].damage;
-
-		if (damage->count) {
-			writes++;
-			dirty += damage->end - damage->first;
-		}
-	}
-	return trigger6_small_update(writes, dirty, dev->height);
 }
 
 /* A worker owns an entire strip, including any overlapping damage clips.
@@ -251,12 +283,14 @@ static void trigger6_convert(struct work_struct *work)
 	struct trigger6_device *dev = worker->dev;
 	struct drm_shadow_plane_state *shadow = worker->shadow;
 	struct drm_framebuffer *fb = shadow->base.fb;
-	unsigned int pitch = fb->width * 3;
+	unsigned int cpp = trigger6_cpp(dev);
+	unsigned int pitch = fb->width * cpp;
 	unsigned int i;
 
 	while ((i = atomic_fetch_inc(&dev->next_strip)) < dev->count) {
 		struct trigger6_chunk *chunk = &dev->chunks[i];
 		const struct trigger6_damage *damage = &chunk->damage;
+		struct trigger6_damage changed = {};
 		unsigned int j;
 
 		for (j = 0; j < damage->count; j++) {
@@ -265,10 +299,22 @@ static void trigger6_convert(struct work_struct *work)
 				.x1 = box->left, .y1 = box->top,
 				.x2 = box->right, .y2 = box->bottom,
 			};
-			struct iosys_map dst = IOSYS_MAP_INIT_VADDR(chunk->payload->transfer_buffer);
+			u8 *cached = chunk->payload->transfer_buffer;
+			struct iosys_map dst;
 
-			iosys_map_incr(&dst, trigger6_pixel_offset(chunk->strip.y1,
-								   pitch, clip.x1, clip.y1));
+			cached += trigger6_raw_offset(chunk->strip.y1, pitch, cpp, clip.x1, clip.y1);
+			iosys_map_set_vaddr(&dst, worker->compare ? worker->scratch : cached);
+#ifdef TRIGGER6_RGB32
+			if (cpp == 4) {
+				if (fb->format->format == DRM_FORMAT_ABGR8888 ||
+				    fb->format->format == DRM_FORMAT_XBGR8888)
+					drm_fb_xrgb8888_to_xbgr8888(&dst, &pitch, &shadow->data[0],
+								    fb, &clip, &worker->format);
+				else
+					drm_fb_memcpy(&dst, &pitch, &shadow->data[0], fb, &clip);
+				continue;
+			}
+#endif
 			/* Single opaque output. Drop alpha and normalize to BGR bytes. */
 			if (fb->format->format == DRM_FORMAT_ABGR8888 ||
 			    fb->format->format == DRM_FORMAT_XBGR8888)
@@ -277,12 +323,17 @@ static void trigger6_convert(struct work_struct *work)
 			else
 				drm_fb_xrgb8888_to_rgb888(&dst, &pitch, &shadow->data[0],
 							  fb, &clip, &worker->format);
+			if (worker->compare)
+				trigger6_merge_rows(cached, worker->scratch, pitch, box, &changed);
 		}
+		if (worker->compare)
+			chunk->damage = changed;
 	}
 }
 
 static unsigned int trigger6_convert_frame(struct trigger6_device *dev,
-					   struct drm_shadow_plane_state *shadow)
+					   struct drm_shadow_plane_state *shadow,
+					   bool compare)
 {
 	unsigned int i, j, pixels = 0, count;
 
@@ -296,6 +347,7 @@ static unsigned int trigger6_convert_frame(struct trigger6_device *dev,
 		}
 	}
 	count = trigger6_worker_count(pixels, READ_ONCE(workers), num_online_cpus());
+	dev->workers[0].compare = compare && pixels < 128 * 1024 && dev->workers[0].scratch;
 	atomic_set(&dev->next_strip, 0);
 	for (i = 0; i < count; i++) {
 		dev->workers[i].shadow = shadow;
@@ -310,45 +362,13 @@ static unsigned int trigger6_convert_frame(struct trigger6_device *dev,
 	return pixels;
 }
 
-int trigger6_update_frame(struct trigger6_device *dev,
-			  struct drm_plane_state *state,
-			  const struct drm_plane_state *old_state)
+static int trigger6_send_cached(struct trigger6_device *dev, bool use_rows,
+				unsigned int *bytes)
 {
-	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
-	struct drm_framebuffer *fb = state->fb;
-	unsigned int pitch = fb->width * 3;
-	unsigned int total = TRIGGER6_HEADER_SIZE + pitch * fb->height;
-	unsigned int i, bytes = 0, pixels = 0;
-	u64 start = ktime_get_ns(), wait, convert = 0, stamp;
-	bool use_rows;
-	int ret;
-
-	/* Only reuse the strips after USB has returned ownership of all buffers. */
-	if (!usb_wait_anchor_empty_timeout(&dev->pending, 1000)) {
-		usb_kill_anchored_urbs(&dev->pending);
-		dev->valid = false;
-		return -ETIMEDOUT;
-	}
-
-	wait = ktime_get_ns() - start;
-	if (!dev->chunks || dev->width != fb->width || dev->height != fb->height) {
-		ret = trigger6_prepare(dev, fb->width, fb->height);
-		if (ret)
-			return ret;
-	}
-	if (atomic_xchg(&dev->transfer_error, 0))
-		dev->valid = false;
-	use_rows = trigger6_plan_damage(dev, state, old_state);
-	use_rows = use_rows && READ_ONCE(partial);
-	dev->valid = false;
-
-	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
-	if (ret)
-		return ret;
-	stamp = ktime_get_ns();
-	pixels = trigger6_convert_frame(dev, shadow);
-	convert = ktime_get_ns() - stamp;
-	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	unsigned int pitch = dev->width * trigger6_cpp(dev);
+	unsigned int total = TRIGGER6_HEADER_SIZE + pitch * dev->height;
+	unsigned int i;
+	int ret = -EINVAL;
 
 	/* Queue the complete transfer without pausing for framebuffer reads. */
 	for (i = 0; i < dev->count; i++) {
@@ -371,20 +391,253 @@ int trigger6_update_frame(struct trigger6_device *dev,
 					     0, span.length);
 		} else {
 			trigger6_set_session(chunk->session, TRIGGER6_COMMAND_ADDRESS,
-					     total, bytes, payload->transfer_buffer_length);
+					     total, *bytes, payload->transfer_buffer_length);
 		}
 		ret = trigger6_send_pair(dev, chunk->session, payload);
 		if (ret)
 			break;
-		bytes += payload->transfer_buffer_length;
+		*bytes += payload->transfer_buffer_length;
 	}
 	/* The command follows the row writes on the same ordered bulk endpoint. */
 	if (!ret && use_rows) {
 		ret = trigger6_send_pair(dev, dev->flip_session, dev->flip);
-		bytes += TRIGGER6_HEADER_SIZE;
+		*bytes += TRIGGER6_HEADER_SIZE;
 	}
+	return ret;
+}
+
+#ifdef TRIGGER6_JPEG_TRIAL
+#include <linux/delay.h>
+#include "trigger6_bars.h"
+
+static_assert(sizeof(trigger6_bars) <= TRIGGER6_MAX_TRANSFER_LENGTH);
+static_assert(TRIGGER6_JPEG_ADDRESS >= TRIGGER6_PIXEL_ADDRESS + 1920 * 1080 * 3);
+static_assert(TRIGGER6_JPEG_ADDRESS + sizeof(trigger6_bars) <= 16 * 1024 * 1024);
+
+static int trigger6_drain_trial(struct trigger6_device *dev, int ret)
+{
+	if (!usb_wait_anchor_empty_timeout(&dev->pending, 1000)) {
+		usb_kill_anchored_urbs(&dev->pending);
+		ret = -ETIMEDOUT;
+	}
+	if (atomic_read(&dev->transfer_error) && !ret)
+		ret = -EIO;
+	if (ret)
+		dev->valid = false;
+	return ret;
+}
+
+static bool trigger6_known_device(struct trigger6_device *dev)
+{
+	struct usb_device *usb = interface_to_usbdev(dev->intf);
+	u8 version[4], ram;
+
+	return le16_to_cpu(usb->descriptor.bcdDevice) == 0x1010 &&
+		!usb_control_msg_recv(usb, 0, 0xb0, USB_DIR_IN | USB_TYPE_VENDOR,
+				       0, 2, version, sizeof(version), 1000, GFP_KERNEL) &&
+		!memcmp(version, "\x01\x14\x09\x17", sizeof(version)) &&
+		!usb_control_msg_recv(usb, 0, 0x88, USB_DIR_IN | USB_TYPE_VENDOR,
+				       0, 0, &ram, 1, 1000, GFP_KERNEL) && ram == 0x3a &&
+		trigger6_read_connector_status(dev, 0) == 1 &&
+		trigger6_read_connector_status(dev, 1) == 0;
+}
+
+#if defined(TRIGGER6_STEPS) || defined(TRIGGER6_STREAM)
+static int trigger6_step_reply(struct usb_device *usb, unsigned int sequence)
+{
+	unsigned long until = jiffies + msecs_to_jiffies(350);
+	__le32 *msg;
+	int ret = -ETIMEDOUT, actual;
+
+	msg = kmalloc(64, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	while (time_before(jiffies, until)) {
+		ret = usb_interrupt_msg(usb, usb_rcvintpipe(usb, 3), msg, 64, &actual, 100);
+		if (ret && ret != -ETIMEDOUT)
+			break;
+		if (!ret && actual == 64 && le32_to_cpu(msg[0]) == 4 &&
+		    le32_to_cpu(msg[3]) == sequence)
+			break;
+		ret = -ETIMEDOUT;
+	}
+	kfree(msg);
+	return ret;
+}
+
+#endif
+
+#ifdef TRIGGER6_STREAM
+#include "trigger6_stream.h"
+#endif
+
+#ifdef TRIGGER6_STEPS
+#include "trigger6_steps.h"
+#endif
+
+/* Fixed patterns only. */
+int trigger6_jpeg_trial(struct trigger6_device *dev)
+{
+	struct usb_device *usb = interface_to_usbdev(dev->intf);
+	struct urb *session = NULL, *payload = NULL;
+	unsigned int bytes = 0;
+	int ret;
+
+	mutex_lock(&dev->trial_lock);
+	ret = -EALREADY;
+#ifdef TRIGGER6_STREAM
+	if (atomic_read(&dev->opened))
+		goto out;
+#endif
+	if (dev->trial_used)
+		goto out;
+	ret = -EAGAIN;
+	if (!dev->valid || !dev->chunks || dev->width != 1920 || dev->height != 1080 ||
+	    READ_ONCE(partial) || atomic64_read(&dev->frames) < 3 ||
+	    atomic64_read(&dev->usb_errors))
+		goto out;
+
+	ret = trigger6_drain_trial(dev, 0);
+	if (ret)
+		goto out;
+	ret = -ENODEV;
+	if (!trigger6_known_device(dev))
+		goto out;
+
+#ifdef TRIGGER6_STEPS
+	ret = trigger6_run_steps(dev);
+	goto out;
+#endif
+	ret = -ENOMEM;
+	session = trigger6_alloc(dev, sizeof(struct trigger6_session));
+	payload = trigger6_alloc(dev, sizeof(trigger6_bars));
+	if (!session || !payload)
+		goto out;
+	memcpy(payload->transfer_buffer, trigger6_bars, sizeof(trigger6_bars));
+	trigger6_set_session(session, TRIGGER6_JPEG_ADDRESS, sizeof(trigger6_bars),
+			     0, sizeof(trigger6_bars));
+	dev->trial_used = true;
+	ret = trigger6_drain_trial(dev, trigger6_send_pair(dev, session, payload));
+	if (ret)
+		goto out;
+	dev->showing_bars = true;
+	mutex_unlock(&dev->trial_lock);
+	msleep(2000);
+	mutex_lock(&dev->trial_lock);
+
+	/* A modeset or unplug may already have discarded the cached strips. */
+	ret = -ECANCELED;
+	if (!dev->showing_bars)
+		goto out;
+	dev->showing_bars = false;
+	if (!dev->valid || usb->state != USB_STATE_CONFIGURED)
+		goto out;
+	ret = trigger6_drain_trial(dev, trigger6_send_cached(dev, false, &bytes));
+	if (!ret) {
+		atomic64_add(bytes, &dev->payload_bytes);
+		atomic64_inc(&dev->frames);
+	}
+out:
+	usb_free_urb(payload);
+	usb_free_urb(session);
+	mutex_unlock(&dev->trial_lock);
+	return ret;
+}
+#endif
+
+int trigger6_update_frame(struct trigger6_device *dev,
+			  struct drm_plane_state *state,
+			  const struct drm_plane_state *old_state)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	unsigned int i, bytes = 0, pixels = 0, cpp = 3;
+	u64 start = ktime_get_ns(), wait, convert = 0, stamp;
+	bool use_rows = false, allow_rows;
+	int ret;
+
+	/* Only reuse the strips after USB has returned ownership of all buffers. */
+	if (!usb_wait_anchor_empty_timeout(&dev->pending, 1000)) {
+		usb_kill_anchored_urbs(&dev->pending);
+		dev->valid = false;
+		return -ETIMEDOUT;
+	}
+
+	wait = ktime_get_ns() - start;
+#ifdef TRIGGER6_RGB32
+	if (READ_ONCE(rgb32) && fb->width == 1920 && fb->height == 1080)
+		cpp = 4;
+#endif
+	if (!dev->chunks || dev->width != fb->width || dev->height != fb->height ||
+	    trigger6_cpp(dev) != cpp) {
+		ret = trigger6_prepare(dev, fb->width, fb->height, cpp);
+		if (ret)
+			return ret;
+	}
+	if (atomic_xchg(&dev->transfer_error, 0))
+		dev->valid = false;
+	trigger6_plan_damage(dev, state, old_state);
+	allow_rows = cpp == 3 && dev->valid && READ_ONCE(partial);
+#ifdef TRIGGER6_STREAM
+	if (dev->streaming)
+		allow_rows = false;
+#endif
+	dev->valid = false;
+
+	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
+	if (ret)
+		return ret;
+	stamp = ktime_get_ns();
+	pixels = trigger6_convert_frame(dev, shadow, allow_rows);
+	convert = ktime_get_ns() - stamp;
+	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+
+	if (allow_rows) {
+		unsigned int writes = 0, rows = 0;
+
+		for (i = 0; i < dev->count; i++) {
+			const struct trigger6_damage *d = &dev->chunks[i].damage;
+
+			if (d->count) {
+				writes++;
+				rows += d->end - d->first;
+			}
+		}
+		if (!writes) {
+			dev->valid = true;
+			atomic64_inc(&dev->skipped);
+			return 0;
+		}
+		use_rows = trigger6_small_update(writes, rows, dev->height);
+	}
+
+#ifdef TRIGGER6_JPEG_TRIAL
+#ifdef TRIGGER6_STREAM
+	if (dev->streaming) {
+		dev->valid = true;
+		dev->generation++;
+		wake_up_all(&dev->changed);
+		return 0;
+	}
+#endif
+	/* Keep the desktop cache current while the adapter displays the pattern. */
+	if (dev->showing_bars) {
+		dev->valid = true;
+		return 0;
+	}
+#endif
+	ret = trigger6_send_cached(dev, use_rows, &bytes);
 	if (!ret) {
 		dev->valid = true;
+#ifdef TRIGGER6_RGB32
+		if (cpp == 4) {
+			if (fb->format->format == DRM_FORMAT_ABGR8888 ||
+			    fb->format->format == DRM_FORMAT_XBGR8888)
+				atomic64_inc(&dev->swapped_frames);
+			else
+				atomic64_inc(&dev->direct_frames);
+		}
+#endif
 		atomic64_add(pixels, &dev->pixels);
 		atomic64_add(wait, &dev->wait_ns);
 		atomic64_add(convert, &dev->convert_ns);

@@ -10,6 +10,59 @@
       packages = eachSystem (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
+          jpeg-test = pkgs.runCommand "trigger6-jpeg-test" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.libjpeg_turbo.bin ];
+          } ''
+            mkdir -p "$out"
+            cp ${./tools/jpeg_trial.py} "$out/jpeg_trial.py"
+            python3 -I "$out/jpeg_trial.py" --ppm | cjpeg -quality 85 -sample 2x2 -baseline > "$out/bars.jpg"
+            djpeg "$out/bars.jpg" > "$out/decoded.ppm"
+            python3 -I "$out/jpeg_trial.py"
+            cp ${./tools/inspect_capture.py} inspect_capture.py
+            PYTHONPATH=. python3 ${./tests/jpeg_trial.py} "$out" ${self.packages.${system}.stream}/bin/trigger6-stream
+            python3 -I "$out/jpeg_trial.py" --header > "$out/trigger6_bars.h"
+            rm "$out/decoded.ppm"
+          '';
+          stream = pkgs.runCommandCC "trigger6-stream" {
+            buildInputs = [ pkgs.libjpeg_turbo ];
+          } ''
+            mkdir -p "$out/bin"
+            cc -O2 -Wall -Wextra -Werror ${./tools/stream.c} -lturbojpeg -o "$out/bin/trigger6-stream"
+            "$out/bin/trigger6-stream"
+          '';
+          jpeg-steps = pkgs.runCommand "trigger6-jpeg-steps" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.libjpeg_turbo.bin ];
+          } ''
+            mkdir -p "$out"
+            cp ${self.packages.${system}.jpeg-test}/trigger6_bars.h "$out/"
+            cp ${./tools/inspect_capture.py} inspect_capture.py
+            cp ${./tools/jpeg_trial.py} jpeg_trial.py
+            PYTHONPATH=. python3 ${./tools/jpeg_steps.py} \
+              ${self.packages.${system}.jpeg-test}/bars.jpg \
+              ${self.packages.${system}.stream}/bin/trigger6-stream > "$out/trigger6_steps_data.h"
+          '';
+          rgb32-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            rgb32 = true;
+          };
+          cursor-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            cursor = true;
+          };
+          steps-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            jpegFixture = self.packages.${system}.jpeg-steps;
+            steps = true;
+          };
+          stream-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            jpegFixture = self.packages.${system}.jpeg-test;
+            stream = true;
+          };
+          jpeg-module = pkgs.callPackage ./package.nix {
+            inherit (pkgs.linuxPackages) kernel;
+            jpegFixture = self.packages.${system}.jpeg-test;
+          };
           default = pkgs.callPackage ./package.nix { inherit (pkgs.linuxPackages) kernel; };
         });
       devShells = eachSystem (system:
@@ -31,21 +84,37 @@
             ];
           };
         in {
+          inherit (self.packages.${system}) stream stream-module steps-module cursor-module rgb32-module;
+          jpeg-module = self.packages.${system}.jpeg-module;
+          jpeg-test = self.packages.${system}.jpeg-test;
           trigger6 = self.packages.${system}.default;
           nixos =
             assert nixpkgs.lib.hasInfix "options trigger6 workers=4 partial=0"
               host.config.boot.extraModprobeConfig;
             nixpkgs.lib.findFirst (pkg: (pkg.pname or "") == "trigger6")
               (throw "Missing trigger6 kernel module") host.config.boot.extraModulePackages;
+          stream-measure = pkgs.runCommand "trigger6-stream-measure-test" { } ''
+            cp ${./tools/stream_measure.py} stream_measure.py
+            PYTHONPATH=. ${pkgs.python3}/bin/python3 ${./tests/test_stream_measure.py}
+            touch "$out"
+          '';
           power = pkgs.runCommand "trigger6-power-test" { } ''
             cp ${./tools/power.py} power.py
             PYTHONPATH=. ${pkgs.python3}/bin/python3 ${./tests/test_power.py}
             touch "$out"
           '';
           capture = pkgs.runCommand "trigger6-capture" { } ''
+            cp ${./tools/cursor.py} cursor.py
+            cp ${./tools/inspect_capture.py} inspect_capture.py
+            PYTHONPATH=. ${pkgs.python3}/bin/python3 ${./tests/test_cursor.py} ${./captures/mctt6.pcapng}
             ${pkgs.python3}/bin/python3 ${./tools/inspect_capture.py} \
               ${./captures/mctt6.pcapng} --decoder ${pkgs.libjpeg_turbo.bin}/bin/djpeg > "$out"
-            grep -q '^full=53 partial=6 ' "$out"
+            ${pkgs.python3}/bin/python3 ${./tools/inspect_capture.py} \
+              ${./captures/mctt6.pcapng} --timeline >> "$out"
+            grep -q 'DRI={1: 59} JPEG_interrupts=59/59' "$out"
+            grep -q 'enabled=1 cmd=4 fmt=13 packets=53 .*reconstructed=53$' "$out"
+            grep -q 'enabled=1 cmd=7 fmt=13 packets=6 .*reconstructed=6$' "$out"
+            grep -q '^full=53 partial=6 .*fragments=131$' "$out"
           '';
           layout = pkgs.runCommandCC "trigger6-layout" { } ''
             cp ${./trigger6_layout.h} trigger6_layout.h

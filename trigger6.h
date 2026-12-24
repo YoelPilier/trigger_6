@@ -12,12 +12,35 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_print.h>
 
+#ifdef TRIGGER6_RGB32
+#define DRIVER_NAME "trigger6_rgb32"
+#elif defined(TRIGGER6_CURSOR)
+#define DRIVER_NAME "trigger6_cursor"
+#elif defined(TRIGGER6_STEPS)
+#define DRIVER_NAME "trigger6_steps"
+#elif defined(TRIGGER6_STREAM)
+#include <linux/miscdevice.h>
+#define DRIVER_NAME "trigger6_plane30"
+#elif defined(TRIGGER6_JPEG_TRIAL)
+#define DRIVER_NAME "trigger6_jpeg"
+#else
 #define DRIVER_NAME "trigger6"
+#endif
 #define DRIVER_DESC "Magic Control Technology Trigger 6"
 
 #define DRIVER_MAJOR 0
 #define DRIVER_MINOR 2
-#define DRIVER_PATCHLEVEL 7
+#ifdef TRIGGER6_RGB32
+#define DRIVER_PATCHLEVEL 14
+#elif defined(TRIGGER6_CURSOR)
+#define DRIVER_PATCHLEVEL 13
+#elif defined(TRIGGER6_STEPS)
+#define DRIVER_PATCHLEVEL 10
+#elif defined(TRIGGER6_STREAM)
+#define DRIVER_PATCHLEVEL 12
+#else
+#define DRIVER_PATCHLEVEL 8
+#endif
 
 
 struct trigger6_mode {
@@ -45,7 +68,7 @@ struct trigger6_session {
 	__le32 dest_addr;
 	__le32 fragment_length;
 	__le32 offset;
-	__le32 output_index;
+	__le32 fragment_flags; /* JPEG trace: bit 0 set before final fragment. */
 	__le32 unk7;
 	__le32 unk8;
 } __packed;
@@ -55,7 +78,7 @@ struct trigger6_session {
 #define TRIGGER6_BGR24_FORMAT 0x9
 
 struct trigger6_video_header {
-	__le32 type; // 0x3 = full, 0x4 = partial?, 0x7 = partial??
+	__le32 type; // 0x3 = primary frame, 0x4 = secondary frame, 0x7 = region
 	__le32 data_length;
 	__le32 sequence_counter;
 	__le32 unk4;	// values seen: 6, 9
@@ -77,6 +100,9 @@ struct trigger6_device {
 	struct drm_connector connector;
 	// TODO Handle more pipes
 	struct drm_simple_display_pipe display_pipe;
+#ifdef TRIGGER6_CURSOR
+	struct t6_cursor *cursor;
+#endif
 
 	struct trigger6_mode modes[30];
 
@@ -87,10 +113,33 @@ struct trigger6_device {
 	atomic_t next_strip;
 	struct urb *flip_session, *flip;
 	atomic_t transfer_error;
+	atomic64_t skipped;
 	atomic64_t frames, partial_frames, payload_bytes, usb_errors;
 	atomic64_t pixels, wait_ns, convert_ns, update_ns;
 	unsigned int count, width, height;
+#ifdef TRIGGER6_RGB32
+	unsigned int cpp;
+	atomic64_t direct_frames, swapped_frames;
+#endif
 	bool valid;
+#ifdef TRIGGER6_JPEG_TRIAL
+	struct mutex trial_lock;
+	bool trial_used, showing_bars;
+#ifdef TRIGGER6_STEPS
+	unsigned int steps_sent, steps_replied, steps_restored;
+#endif
+#ifdef TRIGGER6_STREAM
+	struct miscdevice bridge;
+	struct delayed_work fallback;
+	wait_queue_head_t changed;
+	atomic_t opened;
+	unsigned long heartbeat;
+	unsigned int generation, consumed, sequence, jpeg_cursor;
+	atomic64_t jpeg_sent, jpeg_replied, jpeg_restored;
+	atomic64_t jpeg_bulk_ns, jpeg_reply_ns, jpeg_lock_ns;
+	bool streaming, registered;
+#endif
+#endif
 };
 
 #define to_trigger6(x) container_of(x, struct trigger6_device, drm)
@@ -104,6 +153,13 @@ int trigger6_read_modes(struct trigger6_device *trigger6, int output_index,
 int trigger6_read_connector_status(struct trigger6_device *trigger6,
 				   int output_index);
 
+#ifdef TRIGGER6_JPEG_TRIAL
+int trigger6_jpeg_trial(struct trigger6_device *dev);
+#ifdef TRIGGER6_STREAM
+void trigger6_stream_init(struct trigger6_device *dev);
+void trigger6_stream_stop(struct trigger6_device *dev);
+#endif
+#endif
 void trigger6_free_frame(struct trigger6_device *dev);
 int trigger6_update_frame(struct trigger6_device *dev,
 			  struct drm_plane_state *state,

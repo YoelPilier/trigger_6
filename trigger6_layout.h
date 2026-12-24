@@ -2,6 +2,12 @@
 #ifndef TRIGGER6_LAYOUT_H
 #define TRIGGER6_LAYOUT_H
 
+#ifdef __KERNEL__
+#include <linux/string.h>
+#else
+#include <string.h>
+#endif
+
 #define TRIGGER6_MAX_TRANSFER_LENGTH 0x19000
 #define TRIGGER6_HEADER_SIZE 48
 #define TRIGGER6_COMMAND_ADDRESS 0x30
@@ -19,12 +25,19 @@ static inline unsigned int trigger6_rows(unsigned int pitch)
 }
 
 /* Only the first strip starts with a video header. */
+static inline unsigned int trigger6_raw_offset(unsigned int first_row,
+					     unsigned int pitch, unsigned int cpp,
+					     unsigned int x, unsigned int y)
+{
+	return (first_row ? 0 : TRIGGER6_HEADER_SIZE) +
+	       (y - first_row) * pitch + x * cpp;
+}
+
 static inline unsigned int trigger6_pixel_offset(unsigned int first_row,
 					       unsigned int pitch,
 					       unsigned int x, unsigned int y)
 {
-	return (first_row ? 0 : TRIGGER6_HEADER_SIZE) +
-	       (y - first_row) * pitch + x * 3;
+	return trigger6_raw_offset(first_row, pitch, 3, x, y);
 }
 
 /* A partial write owns complete rows. Unchanged columns come from the cache. */
@@ -89,6 +102,39 @@ static inline int trigger6_small_update(unsigned int writes, unsigned int rows,
 	return writes && writes <= TRIGGER6_MAX_ROW_WRITES &&
 	       rows && rows <= height / 8;
 }
+
+/* Compare only converted bytes. The other columns remain in the USB cache.
+ * Accumulate the tightest contiguous row range across overlapping clips.
+ */
+static inline void trigger6_merge_rows(unsigned char *cached, const unsigned char *src,
+				       unsigned int pitch, const struct trigger6_clip *clip,
+				       struct trigger6_damage *changed)
+{
+	unsigned int len = (clip->right - clip->left) * 3;
+	unsigned int y;
+
+	for (y = clip->top; y < clip->bottom; y++) {
+		if (memcmp(cached, src, len)) {
+			memcpy(cached, src, len);
+			if (!changed->count || y < changed->first)
+				changed->first = y;
+			if (y + 1 > changed->end)
+				changed->end = y + 1;
+			changed->count = 1;
+		}
+		if (y + 1 < clip->bottom) {
+			cached += pitch;
+			src += pitch;
+		}
+	}
+}
+
+/* Keep decoded 1080p NV12 separate from BGR24 and JPEG inputs.
+ * Retain the low address bits of the verified single-frame destination.
+ */
+#define TRIGGER6_NV12_Y  (9U * 1024 * 1024 + 0x30)
+#define TRIGGER6_NV12_UV (TRIGGER6_NV12_Y + 1920U * 1080)
+#define TRIGGER6_NV12_END (TRIGGER6_NV12_UV + 1920U * 540)
 
 #define TRIGGER6_MAX_WORKERS 4
 

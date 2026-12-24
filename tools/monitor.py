@@ -25,6 +25,9 @@ def monitor(device, seconds, mode, stop_on_error=False):
         print(connector.name, read(connector / "status"), read(connector / "enabled"))
     stats = next(device.glob("*/transfer_stats"), None)
     timing = next(device.glob("*/update_stats"), None)
+    skipped = next(device.glob("*/skipped_frames"), None)
+    if skipped:
+        previous_skipped = int(read(skipped))
     if timing:
         old_timing = list(map(int, read(timing).split()))
     if stats:
@@ -59,6 +62,10 @@ def monitor(device, seconds, mode, stop_on_error=False):
         elif mode:
             fps = rate / requests
             line += f"        | {fps:5.1f} cuadros/s, {fps * width * height * 3 / 1e6:.1f} MB/s BGR"
+        if skipped:
+            current_skipped = int(read(skipped))
+            line += f" | {current_skipped - previous_skipped} repetidos omitidos"
+            previous_skipped = current_skipped
         if timing:
             sample = list(map(int, read(timing).split()))
             n, pixels, wait, convert, update = [b - a for a, b in zip(old_timing, sample)]

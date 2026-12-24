@@ -4,9 +4,9 @@
 #include <string.h>
 #include "trigger6_layout.h"
 
-static void check(unsigned int width, unsigned int height)
+static void check(unsigned int width, unsigned int height, unsigned int cpp)
 {
-	unsigned int pitch = width * 3, rows = trigger6_rows(pitch);
+	unsigned int pitch = width * cpp, rows = trigger6_rows(pitch);
 	unsigned int total = TRIGGER6_HEADER_SIZE + pitch * height;
 	unsigned char *frame = calloc(total, 1);
 	unsigned int offset = 0;
@@ -19,12 +19,12 @@ static void check(unsigned int width, unsigned int height)
 
 		assert(size <= TRIGGER6_MAX_TRANSFER_LENGTH);
 		for (unsigned int y = first; y < end; y++) {
-			unsigned int start = trigger6_pixel_offset(first, pitch, 1, y);
+			unsigned int start = trigger6_raw_offset(first, pitch, cpp, 1, y);
 
-			assert(offset + start == TRIGGER6_HEADER_SIZE + y * pitch + 3);
-			assert(start + pitch - 3 <= size);
+			assert(offset + start == TRIGGER6_HEADER_SIZE + y * pitch + cpp);
+			assert(start + pitch - cpp <= size);
 			if (y >= top && y < bottom)
-				memset(frame + offset + start, 1, pitch - 6);
+				memset(frame + offset + start, 1, pitch - 2 * cpp);
 		}
 		offset += size;
 	}
@@ -34,7 +34,7 @@ static void check(unsigned int width, unsigned int height)
 	for (unsigned int y = 0; y < height; y++)
 		for (unsigned int x = 0; x < pitch; x++)
 			assert(frame[TRIGGER6_HEADER_SIZE + pitch * y + x] ==
-			       (y >= top && y < bottom && x >= 3 && x < pitch - 3));
+			       (y >= top && y < bottom && x >= cpp && x < pitch - cpp));
 	free(frame);
 }
 
@@ -105,8 +105,36 @@ static void check_overflow(void)
 	assert(d.clips[0].top == d.first && d.clips[0].bottom == d.end);
 }
 
+static void check_merge(void)
+{
+	unsigned char cached[48] = {0}, src[48] = {0};
+	struct trigger6_clip clip = {1, 34, 3, 38};
+	struct trigger6_damage changed = {0};
+
+	/* Four rows, two active pixels and untouched neighbouring columns. */
+	src[0] = src[9] = 9;
+	trigger6_merge_rows(cached + 3, src + 3, 12, &clip, &changed);
+	assert(!changed.count && !cached[0] && !cached[9]);
+	src[15] = 17;
+	src[44] = 23;
+	trigger6_merge_rows(cached + 3, src + 3, 12, &clip, &changed);
+	assert(changed.count && changed.first == 35 && changed.end == 38);
+	assert(cached[15] == 17 && cached[44] == 23 && !cached[9]);
+	src[3] = 1;
+	trigger6_merge_rows(cached + 3, src + 3, 12, &clip, &changed);
+	assert(changed.first == 34 && changed.end == 38);
+	changed = (struct trigger6_damage){0};
+	trigger6_merge_rows(cached + 3, src + 3, 12, &clip, &changed);
+	assert(!changed.count);
+}
+
 int main(void)
 {
+	assert(TRIGGER6_PIXEL_ADDRESS + 1920 * 1080 * 3 < 8U * 1024 * 1024);
+	assert(TRIGGER6_NV12_Y == 0x900030);
+	assert(TRIGGER6_NV12_UV == 0xafa430);
+	assert(TRIGGER6_NV12_END <= 16U * 1024 * 1024);
+	check_merge();
 	assert(trigger6_worker_count(32 * 32, 4, 8) == 1);
 	assert(trigger6_worker_count(1920 * 1080, 4, 8) == 4);
 	assert(trigger6_worker_count(1920 * 1080, 1, 8) == 1);
@@ -125,10 +153,13 @@ int main(void)
 	check_updates(1366, 768);
 	check_updates(1920, 1080);
 	check_updates(4096, 4096);
-	check(640, 480);
-	check(1366, 768);
-	check(1920, 1080);
-	check(1920, 34);
-	check(4096, 4096);
+	check(640, 480, 3);
+	check(1366, 768, 3);
+	check(1920, 1080, 3);
+	check(1920, 1080, 4);
+	assert(trigger6_rows(1920 * 4) == 13);
+	assert(TRIGGER6_PIXEL_ADDRESS + 1920 * 1080 * 4 < 8 * 1024 * 1024);
+	check(1920, 34, 3);
+	check(4096, 4096, 3);
 	return 0;
 }

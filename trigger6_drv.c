@@ -21,6 +21,9 @@
 #include <drm/drm_simple_kms_helper.h>
 
 #include "trigger6.h"
+#ifdef TRIGGER6_CURSOR
+#include "trigger6_cursor.h"
+#endif
 
 static int trigger6_usb_suspend(struct usb_interface *interface,
 				pm_message_t message)
@@ -57,7 +60,14 @@ static const struct drm_driver driver = {
 
 static const struct drm_mode_config_funcs trigger6_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create_with_dirty,
+#ifdef TRIGGER6_CURSOR
+	.atomic_state_alloc = t6_state_alloc,
+	.atomic_state_clear = drm_atomic_state_default_clear,
+	.atomic_state_free = t6_state_free,
+	.atomic_check = t6_check,
+#else
 	.atomic_check = drm_atomic_helper_check,
+#endif
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
@@ -103,8 +113,19 @@ static void trigger6_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct trigger6_device *device = to_trigger6(pipe->crtc.dev);
 
+#ifdef TRIGGER6_JPEG_TRIAL
+	mutex_lock(&device->trial_lock);
+#endif
+#ifdef TRIGGER6_CURSOR
+	device->cursor->valid = false;
+	if (!drm_dev_is_unplugged(&device->drm) && t6_hide(device))
+		atomic64_inc(&device->cursor->errors);
+#endif
 	trigger6_free_frame(device);
 	trigger6_disable_output(device);
+#ifdef TRIGGER6_JPEG_TRIAL
+	mutex_unlock(&device->trial_lock);
+#endif
 }
 
 enum drm_mode_status
@@ -124,12 +145,24 @@ static void trigger6_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_rect damage;
 	int idx, ret;
 
+#ifdef TRIGGER6_CURSOR
+	if (dev->valid && state->state &&
+	    container_of(state->state, struct t6_commit, base)->cursor_only &&
+	    !atomic_read(&dev->transfer_error))
+		return;
+#endif
 	if (!drm_atomic_helper_damage_merged(old_state, state, &damage))
 		return;
 	if (!drm_dev_enter(&dev->drm, &idx))
 		return;
 
+#ifdef TRIGGER6_JPEG_TRIAL
+	mutex_lock(&dev->trial_lock);
+#endif
 	ret = trigger6_update_frame(dev, state, old_state);
+#ifdef TRIGGER6_JPEG_TRIAL
+	mutex_unlock(&dev->trial_lock);
+#endif
 	if (ret)
 		drm_err_ratelimited(&dev->drm, "Frame update failed: %d\n", ret);
 	drm_dev_exit(idx);
@@ -172,6 +205,12 @@ static int trigger6_usb_probe(struct usb_interface *interface,
 	if (IS_ERR(trigger6))
 		return PTR_ERR(trigger6);
 
+#ifdef TRIGGER6_JPEG_TRIAL
+	mutex_init(&trigger6->trial_lock);
+#ifdef TRIGGER6_STREAM
+	init_waitqueue_head(&trigger6->changed);
+#endif
+#endif
 	trigger6->intf = interface;
 	dev = &trigger6->drm;
 
@@ -212,6 +251,11 @@ static int trigger6_usb_probe(struct usb_interface *interface,
 
 	drm_plane_enable_fb_damage_clips(&trigger6->display_pipe.plane);
 
+#ifdef TRIGGER6_CURSOR
+	ret = t6_cursor_init(trigger6, trigger6_modifiers);
+	if (ret)
+		return ret;
+#endif
 	drm_mode_config_reset(dev);
 
 	usb_set_intfdata(interface, trigger6);
@@ -225,6 +269,9 @@ static int trigger6_usb_probe(struct usb_interface *interface,
 	}
 
 	drm_client_setup(dev, NULL);
+#ifdef TRIGGER6_STREAM
+	trigger6_stream_init(trigger6);
+#endif
 
 	return 0;
 }
@@ -235,7 +282,13 @@ static void trigger6_usb_disconnect(struct usb_interface *interface)
 	struct drm_device *dev = &trigger6->drm;
 
 	drm_kms_helper_poll_fini(dev);
+#ifdef TRIGGER6_STREAM
+	trigger6_stream_stop(trigger6);
+#endif
 	drm_dev_unplug(dev);
+#ifdef TRIGGER6_STREAM
+	cancel_delayed_work_sync(&trigger6->fallback);
+#endif
 	drm_atomic_helper_shutdown(dev);
 
 	trigger6_free_frame(trigger6);
@@ -246,6 +299,17 @@ static const struct usb_device_id id_table[] = {
 	{},
 };
 MODULE_DEVICE_TABLE(usb, id_table);
+
+#ifdef TRIGGER6_RGB32
+static ssize_t rgb32_stats_show(struct device *device, struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%u %lld %lld\n", READ_ONCE(dev->cpp),
+			  atomic64_read(&dev->direct_frames), atomic64_read(&dev->swapped_frames));
+}
+static DEVICE_ATTR_RO(rgb32_stats);
+#endif
 
 static ssize_t transfer_stats_show(struct device *device,
 				   struct device_attribute *attr, char *buf)
@@ -270,8 +334,85 @@ static ssize_t update_stats_show(struct device *device,
 }
 static DEVICE_ATTR_RO(update_stats);
 
+static ssize_t skipped_frames_show(struct device *device,
+				   struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&dev->skipped));
+}
+static DEVICE_ATTR_RO(skipped_frames);
+
+#ifdef TRIGGER6_JPEG_TRIAL
+static ssize_t jpeg_trial_store(struct device *device, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+	int idx, ret;
+
+	if (!sysfs_streq(buf, "bars"))
+		return -EINVAL;
+	if (!drm_dev_enter(&dev->drm, &idx))
+		return -ENODEV;
+	ret = trigger6_jpeg_trial(dev);
+	drm_dev_exit(idx);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(jpeg_trial);
+#endif
+
+#ifdef TRIGGER6_STEPS
+static ssize_t jpeg_steps_show(struct device *device, struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%u %u %u\n", READ_ONCE(dev->steps_sent),
+			  READ_ONCE(dev->steps_replied), READ_ONCE(dev->steps_restored));
+}
+static DEVICE_ATTR_RO(jpeg_steps);
+#endif
+
+#ifdef TRIGGER6_STREAM
+static ssize_t jpeg_stats_show(struct device *device, struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%lld %lld %lld\n", atomic64_read(&dev->jpeg_sent),
+			  atomic64_read(&dev->jpeg_replied), atomic64_read(&dev->jpeg_restored));
+}
+static DEVICE_ATTR_RO(jpeg_stats);
+
+static ssize_t jpeg_times_show(struct device *device, struct device_attribute *attr, char *buf)
+{
+	struct trigger6_device *dev = usb_get_intfdata(to_usb_interface(device));
+
+	return sysfs_emit(buf, "%lld %lld %lld\n", atomic64_read(&dev->jpeg_bulk_ns),
+			  atomic64_read(&dev->jpeg_reply_ns), atomic64_read(&dev->jpeg_lock_ns));
+}
+static DEVICE_ATTR_RO(jpeg_times);
+#endif
+
 static struct attribute *trigger6_attrs[] = {
+#ifdef TRIGGER6_STREAM
+	&dev_attr_jpeg_stats.attr,
+	&dev_attr_jpeg_times.attr,
+#endif
+#ifdef TRIGGER6_STEPS
+	&dev_attr_jpeg_steps.attr,
+#endif
+#ifdef TRIGGER6_JPEG_TRIAL
+	&dev_attr_jpeg_trial.attr,
+#endif
+	&dev_attr_skipped_frames.attr,
 	&dev_attr_update_stats.attr,
+#ifdef TRIGGER6_CURSOR
+	&dev_attr_cursor_stats.attr,
+#ifdef TRIGGER6_RGB32
+	&dev_attr_rgb32_stats.attr,
+#endif
+#endif
 	&dev_attr_transfer_stats.attr,
 	NULL
 };
